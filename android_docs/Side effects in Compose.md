@@ -1,5 +1,5 @@
 <!--android-docs
-{"v":2,"id":"mvnz2tc6","docKey":"Ghi chú chung::0","doc":"Ghi chú chung","page":1,"ts":1792942144897,"quote":"","xr":0.9,"yr":0.05,"title":"Side-effects in Compose","ord":1}
+{"v":2,"id":"mvnz2tc6","docKey":"Ghi chú chung::0","doc":"Ghi chú chung","page":1,"ts":1792942144897,"quote":"","xr":0.9,"yr":0.05,"title":"Side-effects in Compose","ord":3}
 -->
 
 # Side-effects in Compose

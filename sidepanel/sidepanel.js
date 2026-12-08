@@ -355,18 +355,6 @@ function shrinkImageToDataUrl(file, maxDim = 1600, quality = 0.82) {
   });
 }
 
-// Cầu nối giữa tab Docs và tab Android Docs
-// id các note vừa bị người dùng xoá trong phiên này → được phép xoá file .md tương ứng
-const docsDeletedIds = new Set();
-let onDocsNotesChanged   = null; // Docs gán → gọi khi Android Docs xoá note
-let docsRequestRestore   = null; // Docs gán → Android Docs gọi để chọn thư mục + khôi phục
-let docsDirState         = null; // Docs gán → 'pending' | 'none' | 'grant' | 'ok' (trạng thái thư mục đồng bộ)
-let docsAutoRestore      = null; // Docs gán → khôi phục ngầm khi list rỗng (đã có thư mục)
-let docsResyncFromFolder = null; // Docs gán → đọc lại note từ thư mục (thư mục là nguồn chính)
-let docsMaybeReopen      = null; // Docs gán → vào tab Docs mà chưa có tài liệu thì mở lại file gần nhất
-let docsRedrawMarkers    = null; // Docs gán → vẽ lại pin/tô sáng (gọi khi quay lại tab CV)
-const adocCount = (o) => (o ? Object.values(o).reduce((s, a) => s + (Array.isArray(a) ? a.length : 0), 0) : 0);
-
 // ============================================================
 // FULLPAGE MODE
 // ============================================================
@@ -378,7 +366,6 @@ if (IS_FULLPAGE) document.documentElement.classList.add('fullpage');
 // ============================================================
 const ALL_TABS = [
   { id: 'json',        label: 'JSON',      icon: '{ }', desc: 'Xử lý và thao tác với dữ liệu JSON' },
-  { id: 'docs',        label: 'CV',        icon: '📄',  desc: 'Đọc file PDF và Word (.docx) — bôi đen để tạo ghi chú' },
   { id: 'androiddocs', label: 'Android document', icon: '📓', desc: 'Xem & soạn tất cả ghi chú' },
   { id: 'imgconv',     label: 'Webp',      icon: '🖼',  desc: 'Convert ảnh sang WebP, giảm dung lượng' },
 ];
@@ -386,14 +373,9 @@ let activeTabId = 'json';
 let tabOrder    = ALL_TABS.map((t) => t.id);   // nạp từ storage lúc init
 let tabDragId   = null;
 
-// CV gọi khi bấm 1 đoạn có ghi chú → Android document mở đúng ghi chú đó
 let adocPendingOpen   = null; // { docKey, id }
-// Nút "+ Ghi chú" ở Android document → mở trình soạn note mới
-let adocPendingNew    = null; // { docKey, page, xr, yr, quote }
-// CV bôi đen "Chọn ghi chú" → Android document vào chế độ chọn note để gắn đoạn
-let adocPendingAttach = null; // { cvKey, page, xr, yr, quote }
-let adocDrag          = null; // { key, id } — đang kéo-thả sắp xếp note
-let docsGetKey        = null; // CV gán → () => docKey của tài liệu đang mở
+let adocPendingNew    = false;
+let adocDrag          = null; // { key, id }
 
 // Đánh số lại thứ tự (ord) theo vị trí trong mảng — giữ được qua vòng đồng bộ thư mục
 const reindexOrd = (arr) => { if (Array.isArray(arr)) arr.forEach((x, i) => { x.ord = i; }); };
@@ -419,31 +401,9 @@ async function showTab(id) {
   const el = $('tab-' + id);
   if (el) el.classList.remove('hidden');
   renderTabBar();
+  if (id === 'json') activeJsonTab.syncScroll();
 
-  // Thư mục android_docs là NGUỒN CHÍNH: mỗi lần mở tab Docs / Android Docs thì
-  // đọc lại từ các file .md trong thư mục (xoá / sửa file bằng tay sẽ được phản ánh).
-  if (id === 'docs') {
-    // Xin quyền / mở lại file gần nhất TRƯỚC (còn user-gesture do bấm tab)
-    let opened = false;
-    if (typeof docsMaybeReopen === 'function') {
-      try { opened = await docsMaybeReopen(); } catch (_) {}
-    }
-    if (!opened && typeof docsResyncFromFolder === 'function') {
-      try { await docsResyncFromFolder(); } catch (_) {}
-    }
-    // Tab CV vừa hiện lại → layout mới có kích thước thật. Vẽ lại pin cho đúng
-    // (lúc ở tab khác, drawMarkers bị bỏ qua vì content đang display:none).
-    if (typeof docsRedrawMarkers === 'function') {
-      try { docsRedrawMarkers(); } catch (_) {}
-    }
-  } else if (id === 'androiddocs') {
-    try { await mergeBundledNotes(); } catch (_) {}
-    if (typeof docsResyncFromFolder === 'function') {
-      try { await docsResyncFromFolder(); } catch (_) {}
-    }
-    if (typeof renderAdocGrantBar === 'function') renderAdocGrantBar();
-    renderAndroidDocs();
-  }
+  if (id === 'androiddocs') await refreshAndroidDocs();
 }
 
 function renderTabBar() {
@@ -516,18 +476,116 @@ function renderTabBar() {
 // ============================================================
 // JSON TAB
 // ============================================================
-function setJsonStatus(msg, isError = false) {
-  const el = $('json-status');
-  el.textContent = msg;
-  el.className = isError ? 'status-bar error' : 'status-bar';
-  if (msg) setTimeout(() => (el.textContent = ''), 3000);
+const jsonTabs = [];
+let activeJsonTab = null;
+let nextJsonTabNumber = 1;
+
+function selectJsonTab(tab) {
+  if (activeJsonTab && activeJsonTab !== tab) {
+    activeJsonTab.button.removeAttribute('aria-current');
+    activeJsonTab.panel.hidden = true;
+  }
+  activeJsonTab = tab;
+  tab.button.setAttribute('aria-current', 'true');
+  tab.panel.hidden = false;
+  tab.syncScroll();
+  tab.button.scrollIntoView({ inline: 'nearest', block: 'nearest' });
 }
 
-// ----- Syntax highlight (lớp màu nằm dưới textarea trong suốt) -----
-const jsonInput     = $('json-input');
-const jsonHighlight = $('json-highlight');
-const jsonFindMarks = $('json-find-marks');
-const jsonErrMarks  = $('json-err-marks');
+function closeJsonTab(tab) {
+  if (jsonTabs.length <= 1) return;
+  const index = jsonTabs.indexOf(tab);
+  jsonTabs.splice(index, 1);
+  if (tab === activeJsonTab) {
+    selectJsonTab(jsonTabs[index] ?? jsonTabs[index - 1]);
+  }
+  tab.dispose();
+  tab.item.remove();
+  tab.panel.remove();
+  if (jsonTabs.length === 1) jsonTabs[0].closeButton.disabled = true;
+  activeJsonTab.button.focus();
+}
+
+function setJsonTabName(tab, name) {
+  tab.button.textContent = name;
+  tab.button.title = `${name} · Nhấp chuột phải để đổi tên`;
+  tab.closeButton.title = `Đóng tab ${name}`;
+  tab.closeButton.setAttribute('aria-label', tab.closeButton.title);
+}
+
+function editJsonTabName(tab) {
+  if (tab.button.hidden) return;
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'json-tab-name-input';
+  input.value = tab.button.textContent;
+  input.setAttribute('aria-label', 'Tên tab JSON');
+
+  function finish(save, restoreFocus) {
+    input.removeEventListener('blur', saveOnBlur);
+    const name = input.value.trim();
+    if (save && name) setJsonTabName(tab, name);
+    input.remove();
+    tab.button.hidden = false;
+    if (restoreFocus) tab.button.focus();
+  }
+
+  const saveOnBlur = () => finish(true, false);
+  input.addEventListener('blur', saveOnBlur);
+  input.addEventListener('keydown', (event) => {
+    event.stopPropagation();
+    if (event.isComposing) return;
+    if (event.key === 'Enter' || event.key === 'Escape') {
+      event.preventDefault();
+      finish(event.key === 'Enter', true);
+    }
+  });
+
+  tab.button.hidden = true;
+  tab.button.before(input);
+  input.focus();
+  input.select();
+}
+
+function addJsonTab() {
+  const number = nextJsonTabNumber++;
+  const panel = $('json-tab-template').content.firstElementChild.cloneNode(true);
+  panel.id = `json-tab-panel-${number}`;
+  panel.setAttribute('aria-labelledby', `json-tab-button-${number}`);
+
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.id = `json-tab-button-${number}`;
+  button.className = 'json-tab-name';
+  button.setAttribute('aria-controls', panel.id);
+
+  const closeButton = document.createElement('button');
+  closeButton.type = 'button';
+  closeButton.className = 'json-tab-close';
+  closeButton.textContent = '×';
+
+  const item = document.createElement('div');
+  item.className = 'json-tab-item';
+  item.append(button, closeButton);
+  $('json-tabs').append(item);
+  $('tab-json').append(panel);
+
+  const tab = { item, button, closeButton, panel, ...setupJsonEditor(panel) };
+  setJsonTabName(tab, `JSON ${number}`);
+  button.addEventListener('click', () => selectJsonTab(tab));
+  closeButton.addEventListener('click', () => closeJsonTab(tab));
+  item.addEventListener('contextmenu', (event) => {
+    if (event.target.closest('.json-tab-name-input')) return;
+    event.preventDefault();
+    editJsonTabName(tab);
+  });
+
+  if (jsonTabs.length === 1) jsonTabs[0].closeButton.disabled = false;
+  closeButton.disabled = jsonTabs.length === 0;
+  jsonTabs.push(tab);
+  selectJsonTab(tab);
+  return tab;
+}
 
 function escapeJsonHtml(s) {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -553,13 +611,6 @@ function highlightJson(src) {
       return m;
     }
   );
-}
-
-// Các lớp màu KHÔNG tự cuộn: chỉ dịch bằng transform theo scroll của textarea
-// → không bị kẹt/giật khi nội dung dài (scrollTop của lớp phủ bị clamp, thanh cuộn lệch kích thước).
-function syncJsonScroll() {
-  const t = `translate(${-jsonInput.scrollLeft}px, ${-jsonInput.scrollTop}px)`;
-  jsonHighlight.style.transform = jsonFindMarks.style.transform = jsonErrMarks.style.transform = t;
 }
 
 // Vị trí lỗi đầu tiên theo message của JSON.parse (0-based line), -1 nếu không rõ
@@ -710,43 +761,6 @@ function jsonErrLines(text) {
   return [...lines].sort((a, b) => a - b);
 }
 
-function renderJsonErrMarks() {
-  const bad = new Set(jsonErrLines(jsonInput.value));
-  if (!bad.size) { jsonErrMarks.innerHTML = ''; return; }
-  const html = jsonInput.value.split('\n').map((ln, i) =>
-    bad.has(i)
-      ? `<span class="json-err-mark">${escapeJsonHtml(ln) || ' '}</span>`
-      : escapeJsonHtml(ln)
-  ).join('\n');
-  jsonErrMarks.innerHTML = html + '\n';
-}
-
-// Phần nặng (quét lỗi + tìm kiếm) chạy trễ khi gõ, tránh giật khi JSON nhiều item
-let jsonHeavyT = null;
-function renderJsonHeavy() {
-  if (!$('json-find').classList.contains('hidden')) runJsonFind(true);
-  else jsonFindMarks.innerHTML = '';
-  renderJsonErrMarks();
-  syncJsonScroll();
-}
-function renderJsonHighlight(deferHeavy = false) {
-  jsonHighlight.innerHTML = highlightJson(jsonInput.value) + '\n';
-  clearTimeout(jsonHeavyT);
-  if (deferHeavy === true && jsonInput.value.length > 20000) jsonHeavyT = setTimeout(renderJsonHeavy, 250);
-  else renderJsonHeavy();
-  syncJsonScroll();
-}
-
-jsonInput.addEventListener('input', () => renderJsonHighlight(true));
-jsonInput.addEventListener('scroll', syncJsonScroll);
-renderJsonHighlight();
-
-// ============================================================
-// JSON — TÌM TRONG EDITOR (Ctrl+F)
-// ============================================================
-let jsonFindMatches = [];   // [{start, end}]
-let jsonFindIdx     = 0;
-
 function buildJsonFindMarks(text, query, curIdx) {
   if (!query) return escapeJsonHtml(text) + '\n';
   const lc = text.toLowerCase();
@@ -764,212 +778,287 @@ function buildJsonFindMarks(text, query, curIdx) {
   return out;
 }
 
-function runJsonFind(keepIdx = false) {
-  const query = $('json-find-input').value;
-  const text  = jsonInput.value;
+function setupJsonEditor(panel) {
+  const part = (name) => panel.querySelector(`[data-json="${name}"]`);
+  const jsonInput = part('input');
+  const jsonHighlight = part('highlight');
+  const jsonFindMarks = part('find-marks');
+  const jsonErrMarks = part('err-marks');
+  const findBar = part('find');
+  const findInput = part('find-input');
+  const replaceInput = part('replace-input');
+  const findCount = part('find-count');
+  const status = part('status');
+  let jsonFindMatches = []; // [{start, end}]
+  let jsonFindIdx = 0;
+  let jsonHeavyT;
+  let statusTimer;
 
-  // Đếm số match
-  jsonFindMatches = [];
-  if (query) {
-    const lc = text.toLowerCase(), q = query.toLowerCase();
-    let pos = lc.indexOf(q);
+  function setJsonStatus(msg, isError = false) {
+    clearTimeout(statusTimer);
+    status.textContent = msg;
+    status.classList.toggle('error', isError);
+    if (msg) statusTimer = setTimeout(() => (status.textContent = ''), 3000);
+  }
+
+  // Các lớp phủ dịch theo vị trí cuộn của textarea.
+  function syncJsonScroll() {
+    if (!jsonInput.clientHeight) return;
+    const t = `translate(${-jsonInput.scrollLeft}px, ${-jsonInput.scrollTop}px)`;
+    jsonHighlight.style.transform = jsonFindMarks.style.transform = jsonErrMarks.style.transform = t;
+  }
+
+  function renderJsonErrMarks() {
+    const bad = new Set(jsonErrLines(jsonInput.value));
+    if (!bad.size) { jsonErrMarks.innerHTML = ''; return; }
+    const html = jsonInput.value.split('\n').map((ln, i) =>
+      bad.has(i)
+        ? `<span class="json-err-mark">${escapeJsonHtml(ln) || ' '}</span>`
+        : escapeJsonHtml(ln)
+    ).join('\n');
+    jsonErrMarks.innerHTML = html + '\n';
+  }
+
+  // Phần nặng (quét lỗi + tìm kiếm) chạy trễ khi gõ, tránh giật khi JSON nhiều item
+  function renderJsonHeavy() {
+    if (!findBar.classList.contains('hidden')) runJsonFind(true);
+    else jsonFindMarks.innerHTML = '';
+    renderJsonErrMarks();
+    syncJsonScroll();
+  }
+  function renderJsonHighlight(deferHeavy = false) {
+    jsonHighlight.innerHTML = highlightJson(jsonInput.value) + '\n';
+    clearTimeout(jsonHeavyT);
+    if (deferHeavy === true && jsonInput.value.length > 20000) jsonHeavyT = setTimeout(renderJsonHeavy, 250);
+    else renderJsonHeavy();
+    syncJsonScroll();
+  }
+
+  jsonInput.addEventListener('input', () => renderJsonHighlight(true));
+  jsonInput.addEventListener('scroll', syncJsonScroll);
+
+  function runJsonFind(keepIdx = false) {
+    const query = findInput.value;
+    const text  = jsonInput.value;
+
+    // Đếm số match
+    jsonFindMatches = [];
+    if (query) {
+      const lc = text.toLowerCase(), q = query.toLowerCase();
+      let pos = lc.indexOf(q);
+      while (pos !== -1) {
+        jsonFindMatches.push({ start: pos, end: pos + query.length });
+        pos = lc.indexOf(q, pos + query.length);
+      }
+    }
+
+    if (!jsonFindMatches.length) jsonFindIdx = 0;
+    else if (!keepIdx)           jsonFindIdx = 0;
+    else                         jsonFindIdx = Math.min(jsonFindIdx, jsonFindMatches.length - 1);
+
+    jsonFindMarks.innerHTML = buildJsonFindMarks(text, query, jsonFindMatches.length ? jsonFindIdx : -1);
+    syncJsonScroll();
+
+    findCount.textContent = jsonFindMatches.length ? `${jsonFindIdx + 1}/${jsonFindMatches.length}` : '0/0';
+    findCount.classList.toggle('none', !!query && !jsonFindMatches.length);
+
+    if (jsonFindMatches.length) scrollJsonMatchIntoView();
+  }
+
+  function scrollJsonMatchIntoView() {
+    const el = jsonFindMarks.querySelector('.find-current');
+    if (!el || !jsonInput.clientHeight) return;
+    const padTop = el.offsetTop, padBottom = padTop + el.offsetHeight;
+    const viewTop = jsonInput.scrollTop, viewH = jsonInput.clientHeight;
+    if (padTop < viewTop + 16) jsonInput.scrollTop = Math.max(0, padTop - 16);
+    else if (padBottom > viewTop + viewH - 16) jsonInput.scrollTop = padBottom - viewH + 16;
+
+    const left = el.offsetLeft, right = left + el.offsetWidth;
+    const viewLeft = jsonInput.scrollLeft, viewW = jsonInput.clientWidth;
+    if (left < viewLeft + 24) jsonInput.scrollLeft = Math.max(0, left - 24);
+    else if (right > viewLeft + viewW - 24) jsonInput.scrollLeft = right - viewW + 24;
+
+    syncJsonScroll();
+  }
+
+  function stepJsonFind(dir) {
+    if (!jsonFindMatches.length) return;
+    jsonFindIdx = (jsonFindIdx + dir + jsonFindMatches.length) % jsonFindMatches.length;
+    jsonFindMarks.innerHTML = buildJsonFindMarks(jsonInput.value, findInput.value, jsonFindIdx);
+    findCount.textContent = `${jsonFindIdx + 1}/${jsonFindMatches.length}`;
+    syncJsonScroll();
+    scrollJsonMatchIntoView();
+  }
+
+  // Thay toàn bộ nội dung. execCommand('insertText') (để Cmd+Z được) chỉ dùng cho nội dung nhỏ và
+  // luôn kiểm tra lại kết quả; không đúng thì gán thẳng .value — không phụ thuộc vào execCommand.
+  function jsonSetText(text) {
+    const st = jsonInput.scrollTop, sl = jsonInput.scrollLeft;
+    jsonInput.focus();
+    if (text.length <= 150000) {
+      jsonInput.setSelectionRange(0, jsonInput.value.length);
+      try { document.execCommand('insertText', false, text); } catch (_) {}
+    }
+    if (jsonInput.value !== text) jsonInput.value = text;
+    renderJsonHighlight();            // dựng lại ngay (không trì hoãn)
+    jsonInput.scrollTop = st; jsonInput.scrollLeft = sl;
+    syncJsonScroll();
+  }
+
+  function replaceJsonAll() {
+    const q = findInput.value;
+    if (!q) { findInput.focus(); return; }
+    const rep = replaceInput.value;
+    const text = jsonInput.value;
+    const lc = text.toLowerCase(), ql = q.toLowerCase();
+    let out = '', i = 0, n = 0, pos = lc.indexOf(ql);
     while (pos !== -1) {
-      jsonFindMatches.push({ start: pos, end: pos + query.length });
-      pos = lc.indexOf(q, pos + query.length);
+      out += text.slice(i, pos) + rep;
+      i = pos + q.length; n++;
+      pos = lc.indexOf(ql, i);
+    }
+    if (!n) { setJsonStatus('Không có kết quả để thay', true); return; }
+    out += text.slice(i);
+    jsonSetText(out);
+    runJsonFind();
+    setJsonStatus(`Đã thay ${n} kết quả`);
+  }
+
+  function replaceJsonOne() {
+    if (!jsonFindMatches.length) { runJsonFind(); return; }
+    const m = jsonFindMatches[jsonFindIdx];
+    const rep = replaceInput.value;
+    const keep = jsonFindIdx;
+    jsonInput.focus();
+    jsonInput.setSelectionRange(m.start, m.end);
+    let ok = false;
+    try { ok = document.execCommand('insertText', false, rep); } catch (_) {}
+    if (!ok) {
+      jsonInput.value = jsonInput.value.slice(0, m.start) + rep + jsonInput.value.slice(m.end);
+      renderJsonHighlight();
+    }
+    jsonFindIdx = keep;
+    runJsonFind(true);
+    replaceInput.focus();
+  }
+
+  function openJsonFind(focusReplace = false) {
+    findBar.classList.remove('hidden');
+    const sel = jsonInput.value.substring(jsonInput.selectionStart, jsonInput.selectionEnd);
+    if (sel && !sel.includes('\n')) findInput.value = sel;
+    runJsonFind();
+    if (focusReplace) { replaceInput.focus(); replaceInput.select(); }
+    else { findInput.focus(); findInput.select(); }
+  }
+
+  function closeJsonFind() {
+    findBar.classList.add('hidden');
+    jsonFindMarks.innerHTML = '';
+    jsonFindMatches = [];
+    jsonInput.focus();
+  }
+
+  findInput.addEventListener('input', () => runJsonFind());
+  findInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter')       { e.preventDefault(); stepJsonFind(e.shiftKey ? -1 : 1); }
+    else if (e.key === 'Escape') { e.preventDefault(); closeJsonFind(); }
+  });
+  replaceInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); (e.metaKey || e.ctrlKey) ? replaceJsonAll() : replaceJsonOne(); }
+    else if (e.key === 'Escape') { e.preventDefault(); closeJsonFind(); }
+  });
+  part('replace-one').addEventListener('click', replaceJsonOne);
+  part('replace-all').addEventListener('click', replaceJsonAll);
+  part('find-next').addEventListener('click',  () => stepJsonFind(1));
+  part('find-prev').addEventListener('click',  () => stepJsonFind(-1));
+  part('find-close').addEventListener('click', closeJsonFind);
+
+  // Ctrl/Cmd+F chỉ chặn khi đang ở tab JSON
+  function handleShortcut(e) {
+    if ((e.ctrlKey || e.metaKey) && (e.key === 'f' || e.key === 'F')) {
+      e.preventDefault();
+      openJsonFind();
+    } else if ((e.ctrlKey || e.metaKey) && (e.key === 'h' || e.key === 'H')) {
+      e.preventDefault();
+      openJsonFind(true);   // bôi đen rồi Cmd/Ctrl+H → điền sẵn ô tìm, nhảy tới ô "Thay bằng"
+    } else if (e.key === 'Escape' && !findBar.classList.contains('hidden')) {
+      closeJsonFind();
     }
   }
 
-  if (!jsonFindMatches.length) jsonFindIdx = 0;
-  else if (!keepIdx)           jsonFindIdx = 0;
-  else                         jsonFindIdx = Math.min(jsonFindIdx, jsonFindMatches.length - 1);
-
-  jsonFindMarks.innerHTML = buildJsonFindMarks(text, query, jsonFindMatches.length ? jsonFindIdx : -1);
-  syncJsonScroll();
-
-  const countEl = $('json-find-count');
-  countEl.textContent = jsonFindMatches.length ? `${jsonFindIdx + 1}/${jsonFindMatches.length}` : (query ? '0/0' : '0/0');
-  countEl.classList.toggle('none', !!query && !jsonFindMatches.length);
-
-  if (jsonFindMatches.length) scrollJsonMatchIntoView();
-}
-
-function scrollJsonMatchIntoView() {
-  const el = jsonFindMarks.querySelector('.find-current');
-  if (!el) return;
-  const padTop = el.offsetTop, padBottom = padTop + el.offsetHeight;
-  const viewTop = jsonInput.scrollTop, viewH = jsonInput.clientHeight;
-  if (padTop < viewTop + 16) jsonInput.scrollTop = Math.max(0, padTop - 16);
-  else if (padBottom > viewTop + viewH - 16) jsonInput.scrollTop = padBottom - viewH + 16;
-
-  const left = el.offsetLeft, right = left + el.offsetWidth;
-  const viewLeft = jsonInput.scrollLeft, viewW = jsonInput.clientWidth;
-  if (left < viewLeft + 24) jsonInput.scrollLeft = Math.max(0, left - 24);
-  else if (right > viewLeft + viewW - 24) jsonInput.scrollLeft = right - viewW + 24;
-
-  syncJsonScroll();
-}
-
-function stepJsonFind(dir) {
-  if (!jsonFindMatches.length) return;
-  jsonFindIdx = (jsonFindIdx + dir + jsonFindMatches.length) % jsonFindMatches.length;
-  jsonFindMarks.innerHTML = buildJsonFindMarks(jsonInput.value, $('json-find-input').value, jsonFindIdx);
-  $('json-find-count').textContent = `${jsonFindIdx + 1}/${jsonFindMatches.length}`;
-  syncJsonScroll();
-  scrollJsonMatchIntoView();
-}
-
-// Thay toàn bộ nội dung. execCommand('insertText') (để Cmd+Z được) chỉ dùng cho nội dung nhỏ và
-// luôn kiểm tra lại kết quả; không đúng thì gán thẳng .value — không phụ thuộc vào execCommand.
-function jsonSetText(text) {
-  const st = jsonInput.scrollTop, sl = jsonInput.scrollLeft;
-  jsonInput.focus();
-  if (text.length <= 150000) {
-    jsonInput.setSelectionRange(0, jsonInput.value.length);
-    try { document.execCommand('insertText', false, text); } catch (_) {}
+  function parseJson() {
+    const raw = jsonInput.value.trim();
+    if (!raw) { setJsonStatus('Chưa có nội dung', true); return null; }
+    try {
+      return JSON.parse(raw);
+    } catch (e) {
+      setJsonStatus('JSON không hợp lệ: ' + e.message, true);
+      return null;
+    }
   }
-  if (jsonInput.value !== text) jsonInput.value = text;
-  renderJsonHighlight();            // dựng lại ngay (không trì hoãn)
-  jsonInput.scrollTop = st; jsonInput.scrollLeft = sl;
-  syncJsonScroll();
-}
 
-function replaceJsonAll() {
-  const q = $('json-find-input').value;
-  if (!q) { $('json-find-input').focus(); return; }
-  const rep = $('json-replace-input').value;
-  const text = jsonInput.value;
-  const lc = text.toLowerCase(), ql = q.toLowerCase();
-  let out = '', i = 0, n = 0, pos = lc.indexOf(ql);
-  while (pos !== -1) {
-    out += text.slice(i, pos) + rep;
-    i = pos + q.length; n++;
-    pos = lc.indexOf(ql, i);
-  }
-  if (!n) { setJsonStatus('Không có kết quả để thay', true); return; }
-  out += text.slice(i);
-  jsonSetText(out);
-  runJsonFind();
-  setJsonStatus(`Đã thay ${n} kết quả`);
-}
-
-function replaceJsonOne() {
-  if (!jsonFindMatches.length) { runJsonFind(); return; }
-  const m = jsonFindMatches[jsonFindIdx];
-  const rep = $('json-replace-input').value;
-  const keep = jsonFindIdx;
-  jsonInput.focus();
-  jsonInput.setSelectionRange(m.start, m.end);
-  let ok = false;
-  try { ok = document.execCommand('insertText', false, rep); } catch (_) {}
-  if (!ok) {
-    jsonInput.value = jsonInput.value.slice(0, m.start) + rep + jsonInput.value.slice(m.end);
+  part('format').addEventListener('click', () => {
+    const parsed = parseJson();
+    if (parsed === null) return;
+    jsonInput.value = JSON.stringify(parsed, null, 2);
+    jsonInput.setSelectionRange(0, 0);
+    jsonInput.scrollTop = jsonInput.scrollLeft = 0;
     renderJsonHighlight();
-  }
-  jsonFindIdx = keep;
-  runJsonFind(true);
-  $('json-replace-input').focus();
+    setJsonStatus('Đã format!');
+  });
+
+  part('shrink').addEventListener('click', () => {
+    const parsed = parseJson();
+    if (parsed === null) return;
+    jsonInput.value = JSON.stringify(parsed);
+    jsonInput.setSelectionRange(0, 0);
+    jsonInput.scrollTop = jsonInput.scrollLeft = 0;
+    renderJsonHighlight();
+    setJsonStatus('Đã shrink!');
+  });
+
+  part('copy').addEventListener('click', () => {
+    const val = jsonInput.value;
+    if (!val) return setJsonStatus('Không có gì để copy', true);
+    navigator.clipboard.writeText(val);
+    setJsonStatus('Đã copy!');
+  });
+
+  part('download').addEventListener('click', () => {
+    const val = jsonInput.value;
+    if (!val) return setJsonStatus('Không có gì để download', true);
+    const blob = new Blob([val], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `data-${Date.now()}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setJsonStatus('Đã download!');
+  });
+
+  part('clear').addEventListener('click', () => {
+    jsonInput.value = '';
+    renderJsonHighlight();
+    setJsonStatus('');
+  });
+
+  return {
+    focus: () => jsonInput.focus(),
+    handleShortcut,
+    syncScroll: syncJsonScroll,
+    dispose() {
+      clearTimeout(jsonHeavyT);
+      clearTimeout(statusTimer);
+    },
+  };
 }
 
-function openJsonFind(focusReplace = false) {
-  const bar = $('json-find');
-  bar.classList.remove('hidden');
-  const sel = jsonInput.value.substring(jsonInput.selectionStart, jsonInput.selectionEnd);
-  if (sel && !sel.includes('\n')) $('json-find-input').value = sel;
-  runJsonFind();
-  if (focusReplace) { $('json-replace-input').focus(); $('json-replace-input').select(); }
-  else { $('json-find-input').focus(); $('json-find-input').select(); }
-}
+addJsonTab();
+$('json-tab-add').addEventListener('click', () => addJsonTab().focus());
 
-function closeJsonFind() {
-  $('json-find').classList.add('hidden');
-  jsonFindMarks.innerHTML = '';
-  jsonFindMatches = [];
-  jsonInput.focus();
-}
-
-$('json-find-input').addEventListener('input', () => runJsonFind());
-$('json-find-input').addEventListener('keydown', (e) => {
-  if (e.key === 'Enter')       { e.preventDefault(); stepJsonFind(e.shiftKey ? -1 : 1); }
-  else if (e.key === 'Escape') { e.preventDefault(); closeJsonFind(); }
-});
-$('json-replace-input').addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') { e.preventDefault(); (e.metaKey || e.ctrlKey) ? replaceJsonAll() : replaceJsonOne(); }
-  else if (e.key === 'Escape') { e.preventDefault(); closeJsonFind(); }
-});
-$('json-replace-one').addEventListener('click', replaceJsonOne);
-$('json-replace-all').addEventListener('click', replaceJsonAll);
-$('json-find-next').addEventListener('click',  () => stepJsonFind(1));
-$('json-find-prev').addEventListener('click',  () => stepJsonFind(-1));
-$('json-find-close').addEventListener('click', closeJsonFind);
-
-// Ctrl/Cmd+F chỉ chặn khi đang ở tab JSON
 document.addEventListener('keydown', (e) => {
-  if ((e.ctrlKey || e.metaKey) && (e.key === 'f' || e.key === 'F') && activeTabId === 'json') {
-    e.preventDefault();
-    openJsonFind();
-  } else if ((e.ctrlKey || e.metaKey) && (e.key === 'h' || e.key === 'H') && activeTabId === 'json') {
-    e.preventDefault();
-    openJsonFind(true);   // bôi đen rồi Cmd/Ctrl+H → điền sẵn ô tìm, nhảy tới ô "Thay bằng"
-  } else if (e.key === 'Escape' && activeTabId === 'json' && !$('json-find').classList.contains('hidden')) {
-    closeJsonFind();
-  }
-});
-
-function parseJson() {
-  const raw = $('json-input').value.trim();
-  if (!raw) { setJsonStatus('Chưa có nội dung', true); return null; }
-  try {
-    return JSON.parse(raw);
-  } catch (e) {
-    setJsonStatus('JSON không hợp lệ: ' + e.message, true);
-    return null;
-  }
-}
-
-$('btn-json-format').addEventListener('click', () => {
-  const parsed = parseJson();
-  if (parsed === null) return;
-  $('json-input').value = JSON.stringify(parsed, null, 2);
-  jsonInput.setSelectionRange(0, 0);
-  jsonInput.scrollTop = jsonInput.scrollLeft = 0;
-  renderJsonHighlight();
-  setJsonStatus('Đã format!');
-});
-
-$('btn-json-shrink').addEventListener('click', () => {
-  const parsed = parseJson();
-  if (parsed === null) return;
-  $('json-input').value = JSON.stringify(parsed);
-  jsonInput.setSelectionRange(0, 0);
-  jsonInput.scrollTop = jsonInput.scrollLeft = 0;
-  renderJsonHighlight();
-  setJsonStatus('Đã shrink!');
-});
-
-$('btn-json-copy').addEventListener('click', () => {
-  const val = $('json-input').value;
-  if (!val) return setJsonStatus('Không có gì để copy', true);
-  navigator.clipboard.writeText(val);
-  setJsonStatus('Đã copy!');
-});
-
-$('btn-json-download').addEventListener('click', () => {
-  const val = $('json-input').value;
-  if (!val) return setJsonStatus('Không có gì để download', true);
-  const blob = new Blob([val], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `data-${Date.now()}.json`;
-  a.click();
-  URL.revokeObjectURL(url);
-  setJsonStatus('Đã download!');
-});
-
-$('btn-json-clear').addEventListener('click', () => {
-  $('json-input').value = '';
-  renderJsonHighlight();
-  $('json-status').textContent = '';
+  if (activeTabId === 'json') activeJsonTab.handleShortcut(e);
 });
 
 // ============================================================
@@ -1156,1277 +1245,386 @@ $('conv-clear').addEventListener('click', () => {
 });
 
 // ============================================================
-// DOCS TAB — đọc PDF / Word (.docx) · copy text · ghi chú
+// ANDROID DOCS — lưu và đồng bộ ghi chú
 // ============================================================
-(() => {
-  const dropzone   = $('docs-dropzone');
-  const fileInput  = $('docs-file-input');
-  const viewer     = $('docs-viewer');
-  const content    = $('docs-content');
-  const statusEl   = $('docs-status');
-  const filenameEl = $('docs-filename');
-  const zoomValEl  = $('docs-zoom-val');
+// ---------- Xuất android_docs.md (ghi đè, để trong thư mục Downloads) ----------
+const pad2 = (x) => String(x).padStart(2, '0');
+const fmtTs = (ts) => {
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+};
 
-  const selTools   = $('docs-seltools');
-  const noteEditor = $('docs-note-editor');
-  const noteView   = $('docs-note-view');
-
-  let currentKind    = null;   // 'pdf' | 'docx'
-  let pdfDoc         = null;
-  let pdfBuffer      = null;
-  let zoom           = 1;
-  let pdfRendering   = false;
-  let pdfRenderAgain = false;
-  let lastRenderW    = 0;
-  let markerFontGen  = 0;      // chống vẽ lại marker lệch nhịp khi font load xong muộn
-
-  let docKey        = null;    // định danh file để lưu note
-  let docNotes      = [];      // { id, page, xr, yr, quote, text, ts, images:[dataURL] }
-  let pendingNote   = null;    // note đang soạn (có .id nếu đang sửa)
-  let pendingBlocks = [];      // [{type:'text',value}|{type:'image',src}] xen kẽ
-  let viewingNote   = null;    // note đang xem
-
-  if (window.pdfjsLib) {
-    pdfjsLib.GlobalWorkerOptions.workerSrc = chrome.runtime.getURL('lib/pdf.worker.min.js');
-  }
-
-  const setStatus = (msg, isErr = false) => {
-    statusEl.textContent = msg || '';
-    statusEl.className = isErr ? 'status-bar error' : 'status-bar';
-  };
-  const updateZoomLabel = () => { zoomValEl.textContent = Math.round(zoom * 100) + '%'; };
-  const hidePops = () => {
-    selTools.classList.add('hidden');
-    noteEditor.classList.add('hidden');
-    noteView.classList.add('hidden');
-    $('docs-img-lightbox').classList.add('hidden');
-  };
-  const flash = (btn, txt) => { const o = btn.textContent; btn.textContent = txt; setTimeout(() => { btn.textContent = o; }, 1200); };
-
-  // ---------- Ảnh trong note ----------
-  function shrinkImage(file, maxDim = 1600, quality = 0.82) {
-    return new Promise((resolve, reject) => {
-      const img = new Image();
-      const url = URL.createObjectURL(file);
-      img.onload = () => {
-        URL.revokeObjectURL(url);
-        let w = img.naturalWidth, h = img.naturalHeight;
-        const s = Math.min(1, maxDim / Math.max(w, h));
-        w = Math.round(w * s); h = Math.round(h * s);
-        const c = document.createElement('canvas');
-        c.width = w; c.height = h;
-        c.getContext('2d').drawImage(img, 0, 0, w, h);
-        resolve(c.toDataURL('image/webp', quality));
-      };
-      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('ảnh lỗi')); };
-      img.src = url;
-    });
-  }
-
-  // ---------- Trình soạn block (văn bản / ảnh xen kẽ) ----------
-  async function addImageBlocks(files) {
-    let added = 0;
-    for (const f of files) {
-      if (!f || !f.type.startsWith('image/')) continue;
-      try { pendingBlocks.push({ type: 'image', src: await shrinkImage(f) }); added++; } catch (_) {}
+function notesToMarkdown(all) {
+  let md = `# Android Docs — Ghi chú\n\n_Cập nhật: ${fmtTs(Date.now())}_\n`;
+  const keys = Object.keys(all).filter((k) => Array.isArray(all[k]) && all[k].length);
+  if (!keys.length) return md + `\n_Chưa có ghi chú nào._\n`;
+  for (const k of keys) {
+    md += `\n## ${k.split('::')[0]}\n`;
+    const notes = [...all[k]].sort((a, b) => (a.page - b.page) || (a.yr - b.yr));
+    for (const n of notes) {
+      md += `\n### Trang ${n.page}\n`;
+      if (n.quote) md += `\n> ${String(n.quote).replace(/\n/g, '\n> ')}\n`;
+      if (n.text) md += `\n${n.text}\n`;
+      for (const src of (n.images || [])) md += `\n<img src="${src}" width="440">\n`;
+      md += `\n<sub>${fmtTs(n.ts)}</sub>\n`;
     }
-    if (added) renderBlocks();
+    md += `\n---\n`;
   }
-  function addTextBlock() {
-    pendingBlocks.push({ type: 'text', value: '' });
-    renderBlocks();
-    const tas = $('docs-note-blocks').querySelectorAll('textarea');
-    tas[tas.length - 1]?.focus();
-  }
-  function moveBlock(i, dir) {
-    const j = i + dir;
-    if (j < 0 || j >= pendingBlocks.length) return;
-    [pendingBlocks[i], pendingBlocks[j]] = [pendingBlocks[j], pendingBlocks[i]];
-    renderBlocks();
-  }
-  const autoGrow = (ta) => {
-    ta.style.height = 'auto';
-    ta.style.height = Math.max(38, Math.min(220, ta.scrollHeight + 2)) + 'px';
+  return md;
+}
+
+// Markdown cho MỘT note — metadata để khôi phục + body là các block xen kẽ
+function oneNoteMarkdown(n, key) {
+  const docName = key.split('::')[0];
+  const t = new Date(n.ts || Date.now());
+  const meta = {
+    v: 2, id: String(n.id), docKey: key, doc: docName,
+    page: n.page, ts: n.ts || Date.now(),
+    quote: n.quote || '', xr: n.xr ?? 0.9, yr: n.yr ?? 0.05,
   };
+  if (n.title) meta.title = n.title;
+  if (typeof n.ord === 'number') meta.ord = n.ord;   // thứ tự kéo-thả
+  let md = `<!--android-docs\n${JSON.stringify(meta)}\n-->\n\n`;
+  md += `# ${((n.title || n.quote) ? String(n.title || n.quote) : '(không có trích dẫn)').replace(/\s*\n\s*/g, ' ')}\n\n`;
+  md += `> ${docName} · trang ${n.page} · ${t.toLocaleString('vi-VN')}\n\n`;
+  md += `<!--body-->\n\n`;
+  for (const b of notesToBlocks(n)) {
+    if (b.type === 'image') md += `<img src="${b.src}" width="480">\n\n`;
+    else if (b.value && b.value.trim()) md += `${trimNL(b.value)}\n\n`;
+  }
+  return md;
+}
 
-  function renderBlocks() {
-    const box = $('docs-note-blocks');
-    box.innerHTML = '';
-    pendingBlocks.forEach((b, i) => {
-      const row = document.createElement('div');
-      row.className = 'docs-block docs-block-' + b.type;
+// Dựng lại note (kèm blocks) từ nội dung 1 file .md
+function parseNoteMd(text) {
+  const m = text.match(/<!--android-docs\s*([\s\S]*?)-->/);
+  if (!m) return null;
+  let meta;
+  try { meta = JSON.parse(m[1].trim()); } catch (_) { return null; }
+  if (!meta?.id || typeof meta.docKey !== 'string' || !meta.docKey) return null;
 
-      if (b.type === 'text') {
-        const ta = document.createElement('textarea');
-        ta.value = b.value || '';
-        ta.rows = 2;
-        ta.placeholder = 'Văn bản (Markdown)…';
-        ta.addEventListener('input', () => { b.value = ta.value; autoGrow(ta); });
-        ta.addEventListener('keydown', (e) => {
-          if (e.key === 'Escape') { e.preventDefault(); closeNoteEditor(); }
-          else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $('docs-note-save').click(); }
-        });
-        row.appendChild(ta);
-        requestAnimationFrame(() => autoGrow(ta));
-      } else {
-        const im = document.createElement('img');
-        im.src = b.src;
-        im.className = 'docs-block-img';
-        im.title = 'Bấm để xem lớn';
-        im.addEventListener('click', () => openLightbox(b.src));
-        row.appendChild(im);
-      }
-
-      const ctl = document.createElement('div');
-      ctl.className = 'docs-block-ctl';
-      const mk = (txt, title, fn, dis) => {
-        const btn = document.createElement('button');
-        btn.textContent = txt; btn.title = title;
-        if (dis) btn.disabled = true;
-        btn.addEventListener('click', fn);
-        return btn;
-      };
-      ctl.append(
-        mk('↑', 'Lên',   () => moveBlock(i, -1), i === 0),
-        mk('↓', 'Xuống', () => moveBlock(i, 1),  i === pendingBlocks.length - 1),
-        mk('✕', 'Xoá',   () => { pendingBlocks.splice(i, 1); renderBlocks(); }),
-      );
-      row.appendChild(ctl);
-      box.appendChild(row);
-    });
+  let body = text.slice(m.index + m[0].length);
+  const bi = body.indexOf('<!--body-->');
+  if (bi >= 0) {
+    body = body.slice(bi + '<!--body-->'.length);
+  } else {
+    // định dạng cũ (v1): bỏ heading + blockquote + marker ảnh
+    body = body.replace(/^\s*#[^\n]*\n/, '').replace(/^\s*>[^\n]*\n/, '');
+    body = body.replace(/\n?<!--images-->\n?/, '\n');
   }
 
-  // ---------- Lưu / nạp ghi chú ----------
-  async function loadNotes() {
-    const { docsNotes = {} } = await chrome.storage.local.get('docsNotes');
-    docNotes = Array.isArray(docsNotes[docKey]) ? docsNotes[docKey] : [];
+  // Tách body thành blocks: dòng <img data:> là block ảnh, phần còn lại gộp thành block text
+  const blocks = [];
+  let buf = [];
+  const flush = () => { const v = trimNL(buf.join('\n')); if (v.trim()) blocks.push({ type: 'text', value: v }); buf = []; };
+  for (const line of body.split('\n')) {
+    const im = line.match(/^\s*<img\s+src="(data:[^"]+)"[^>]*>\s*$/);
+    if (im) { flush(); blocks.push({ type: 'image', src: im[1] }); }
+    else buf.push(line);
   }
-  async function persistNotes() {
-    const { docsNotes = {} } = await chrome.storage.local.get('docsNotes');
-    if (docNotes.length) docsNotes[docKey] = docNotes;
-    else delete docsNotes[docKey];
-    await chrome.storage.local.set({ docsNotes });
-    scheduleExportMarkdown();
-  }
+  flush();
 
-  // ---------- Xuất android_docs.md (ghi đè, để trong thư mục Downloads) ----------
-  const pad2 = (x) => String(x).padStart(2, '0');
-  const fmtTs = (ts) => {
-    const d = new Date(ts);
-    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  const out = {
+    id: String(meta.id), docKey: meta.docKey,
+    page: meta.page || 1, quote: meta.quote || '',
+    title: meta.title || '',
+    blocks,
+    text: blocksToText(blocks),
+    images: blocksToImages(blocks),
+    ts: meta.ts || 0,
+    xr: typeof meta.xr === 'number' ? meta.xr : 0.9,
+    yr: typeof meta.yr === 'number' ? meta.yr : 0.05,
   };
+  if (typeof meta.ord === 'number') out.ord = meta.ord;
+  return out;
+}
 
-  function notesToMarkdown(all) {
-    let md = `# Android Docs — Ghi chú\n\n_Cập nhật: ${fmtTs(Date.now())}_\n`;
-    const keys = Object.keys(all).filter((k) => Array.isArray(all[k]) && all[k].length);
-    if (!keys.length) return md + `\n_Chưa có ghi chú nào._\n`;
-    for (const k of keys) {
-      md += `\n## ${k.split('::')[0]}\n`;
-      const notes = [...all[k]].sort((a, b) => (a.page - b.page) || (a.yr - b.yr));
-      for (const n of notes) {
-        md += `\n### Trang ${n.page}\n`;
-        if (n.quote) md += `\n> ${String(n.quote).replace(/\n/g, '\n> ')}\n`;
-        if (n.text) md += `\n${n.text}\n`;
-        for (const src of (n.images || [])) md += `\n<img src="${src}" width="440">\n`;
-        md += `\n<sub>${fmtTs(n.ts)}</sub>\n`;
-      }
-      md += `\n---\n`;
-    }
-    return md;
-  }
+// Ghi vào thư mục: android_docs.json (khôi phục) + mỗi note 1 file note-<id>.md
+// Tên file .md theo đoạn text đã bôi đen (quote)
+function noteSlug(n) {
+  let s = String(n.title || n.quote || '')
+    .replace(/[\/\\:*?"<>| -]/g, ' ')   // ky tu cam -> space, GIU chu & khoang trang
+    .replace(/\s+/g, ' ')
+    .replace(/^[.\s]+/, '')
+    .slice(0, 80)
+    .replace(/[.\s]+$/, '')
+    .trim();
+  return s || ('note-' + n.id);
+}
 
-  // ---------- Thư mục lưu android_docs.md (File System Access) ----------
-  let dirHandle      = null;  // FileSystemDirectoryHandle của folder người dùng chọn
-  let dirNeedsGrant  = false; // đã chọn folder nhưng quyền ghi bị mất (cần bấm cấp lại)
-  let lastFileHandle = null;  // FileSystemFileHandle của file mở gần nhất (để tự mở lại)
-  let dirBusy        = false; // đang GHI vào thư mục → chặn resync đọc bản dở dang
-  let lastLocalWrite = 0;     // mốc lần cuối app tự ghi storage (chống resync đua)
-  let notesSeq       = 0;     // tăng mỗi khi docsNotes trong storage bị đổi (kể cả từ tab khác)
-  let resyncWriting  = false; // resync đang tự ghi storage → không tính là thay đổi cục bộ
-  chrome.storage.onChanged.addListener((ch, area) => {
-    if (area === 'local' && ch.docsNotes && !resyncWriting) { notesSeq++; setDirty(true); }
+const androidNotesFile = 'android_docs.json';
+let bundledAndroidNotesRequest;
+
+// Giữ nguyên kho IndexedDB để mở lại thư mục đã cấp quyền ở các phiên bản cũ.
+function androidDocsFolderEntry(mode, access) {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open('docs-fs', 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('kv');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction('kv', mode);
+      const request = access(tx.objectStore('kv'));
+      db.close();
+      tx.oncomplete = () => resolve(request.result);
+      tx.onabort = () => reject(tx.error);
+    };
   });
-  // Cờ "storage có thay đổi chưa ghi ra thư mục" phải LƯU BỀN: nếu sửa note khi thư mục chưa được
-  // cấp quyền rồi đóng/mở lại app, cờ trong RAM mất → lần Cấp quyền sau sẽ đọc thư mục (bản cũ)
-  // đè lên storage và làm mất thay đổi vừa sửa.
-  const setDirty = (v) => {
-    dirOutOfSync = v;
-    try { chrome.storage.local.set({ docsDirty: !!v }); } catch (_) {}
-  };
-  let dirOutOfSync   = false; // storage vừa đổi nhưng CHƯA CHẮC đã ghi ra thư mục
-                               // (vd. sửa note lúc thư mục chưa được cấp quyền ghi) →
-                               // lần resync tiếp theo phải đẩy ra đĩa trước, không được đọc ngược
+}
 
-  function idbReq(mode, fn) {
-    return new Promise((resolve, reject) => {
-      const open = indexedDB.open('docs-fs', 1);
-      open.onupgradeneeded = () => open.result.createObjectStore('kv');
-      open.onerror = () => reject(open.error);
-      open.onsuccess = () => {
-        const tx = open.result.transaction('kv', mode);
-        const out = fn(tx.objectStore('kv'));
-        tx.oncomplete = () => resolve(out && out.result);
-        tx.onerror = () => reject(tx.error);
-      };
+function getAndroidDocsFolder() {
+  return androidDocsFolderEntry('readonly', (store) => store.get('androidDocsDir'));
+}
+
+function fetchBundledAndroidNotes() {
+  return bundledAndroidNotesRequest ??= (async () => {
+    const response = await fetch(chrome.runtime.getURL('android_docs/' + androidNotesFile));
+    if (!response.ok) throw new Error(`Đọc dữ liệu đóng gói thất bại (${response.status})`);
+    return response.json();
+  })().catch(() => {
+    bundledAndroidNotesRequest = null;
+    return null;
+  });
+}
+
+// Ghi chú cũ đã từng được chuyển giữa các nhóm, nên nhận diện theo id.
+function mergeAndroidNotes(sources, tombstones) {
+  const byId = new Map();
+  for (const { notes, preferOnTie } of sources) {
+    for (const [key, entries] of Object.entries(notes ?? {})) {
+      if (!Array.isArray(entries)) continue;
+      for (const note of entries) {
+        if (note?.id == null) continue;
+        const id = String(note.id);
+        const time = note.ts || 0;
+        if (Object.hasOwn(tombstones, id) && tombstones[id] >= time) continue;
+        const old = byId.get(id);
+        const oldTime = old?.note.ts || 0;
+        if (!old || time > oldTime || (preferOnTie && time === oldTime)) {
+          byId.set(id, { key, note: note.id === id ? note : { ...note, id } });
+        }
+      }
+    }
+  }
+  const groups = new Map();
+  for (const { key, note } of byId.values()) {
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(note);
+  }
+  return Object.fromEntries(groups);
+}
+
+async function readAndroidDocsFolder(folder) {
+  const files = new Map();
+  const groups = new Map();
+  for await (const [name, handle] of folder.entries()) {
+    const lowerName = name.toLowerCase();
+    const file = { name, note: null };
+    files.set(lowerName, file);
+    if (handle.kind !== 'file' || !lowerName.endsWith('.md')) continue;
+    const text = await (await handle.getFile()).text();
+    const note = parseNoteMd(text);
+    if (!note) continue;
+    file.note = note;
+    file.text = text;
+    if (!groups.has(note.docKey)) groups.set(note.docKey, []);
+    groups.get(note.docKey).push(note);
+  }
+
+  const markdown = Object.fromEntries(groups);
+  if (!files.has(androidNotesFile)) return { notes: markdown, files };
+
+  try {
+    const handle = await folder.getFileHandle(files.get(androidNotesFile).name);
+    const backup = JSON.parse(await (await handle.getFile()).text());
+    if (!backup || typeof backup !== 'object' || Array.isArray(backup)) {
+      throw new Error('Bản sao JSON không hợp lệ.');
+    }
+    // Giữ cấu trúc block trong JSON khi Markdown chỉ là bản xuất giống hệt.
+    for (const [key, entries] of Object.entries(markdown)) {
+      const saved = Array.isArray(backup[key]) ? backup[key] : [];
+      markdown[key] = entries.map((entry) => {
+        const version = saved.find((note) => note && String(note.id) === entry.id && note.ts === entry.ts);
+        if (!version) return entry;
+        const exported = parseNoteMd(oneNoteMarkdown(version, key));
+        return JSON.stringify(exported) === JSON.stringify(entry) ? version : entry;
+      });
+    }
+    const notes = mergeAndroidNotes([{ notes: backup }, { notes: markdown, preferOnTie: true }], {});
+    return { notes, files };
+  } catch (error) {
+    if (!groups.size) throw error;
+    return { notes: markdown, files, backupUnreadable: true };
+  }
+}
+
+async function writeAndroidDocsFolder(folder, snapshot, notes, tombstones) {
+  async function write(name, text) {
+    const file = await folder.getFileHandle(name, { create: true });
+    const stream = await file.createWritable();
+    try {
+      await stream.write(text);
+      await stream.close();
+    } catch (error) {
+      await stream.abort().catch(() => {});
+      throw error;
+    }
+  }
+
+  const filenames = new Set(snapshot.files.keys());
+  const existing = new Map();
+  for (const file of snapshot.files.values()) {
+    if (file.note) existing.set(file.note.id, file);
+  }
+  for (const [key, entries] of Object.entries(notes)) {
+    for (const note of entries) {
+      const saved = existing.get(note.id);
+      const title = noteSlug(note);
+      let name = saved?.name ?? `${title}.md`;
+      let suffix = 2;
+      while (!saved && filenames.has(name.toLowerCase())) name = `${title} (${suffix++}).md`;
+      filenames.add(name.toLowerCase());
+      const markdown = oneNoteMarkdown(note, key);
+      if (saved?.text !== markdown) await write(name, markdown);
+    }
+  }
+  await write(snapshot.files.get(androidNotesFile)?.name ?? androidNotesFile, JSON.stringify(notes, null, 2));
+
+  for (const { name, note } of snapshot.files.values()) {
+    if (note && Object.hasOwn(tombstones, note.id) && tombstones[note.id] >= note.ts) {
+      try { await folder.removeEntry(name); }
+      catch (error) { if (error.name !== 'NotFoundError') throw error; }
+    }
+  }
+}
+
+function setAndroidDocsFolderNotice(message = '', permissionMode = '') {
+  const notice = $('adoc-grant-bar');
+  notice.classList.toggle('hidden', !message);
+  $('adoc-folder-message').textContent = message;
+  const button = $('adoc-grant-btn');
+  button.dataset.mode = permissionMode;
+  button.classList.toggle('hidden', !permissionMode);
+}
+
+async function readAndroidNotesSources() {
+  const state = await chrome.storage.local.get([
+    'docsNotes', 'docsNotesBackup', 'docsLastRecoveredBackup', 'docsTombstones', 'docsDirty',
+  ]);
+  const bundled = await fetchBundledAndroidNotes();
+  const tombstones = state.docsTombstones ?? {};
+  let message = bundled ? '' : 'Không đọc được dữ liệu đóng gói.';
+  let permissionMode = '';
+  let folder;
+  let snapshot;
+  try {
+    folder = await getAndroidDocsFolder();
+    if (folder) {
+      if ((await folder.queryPermission({ mode: 'read' })) === 'granted') {
+        snapshot = await readAndroidDocsFolder(folder);
+        if (snapshot.backupUnreadable) message = 'Đã nạp Markdown. Bản sao JSON trong thư mục không đọc được.';
+      } else {
+        message = 'Cần cấp lại quyền để đọc thư mục ghi chú.';
+        permissionMode = 'read';
+      }
+    }
+  } catch (_) {
+    message = 'Không đọc được thư mục ghi chú. Bạn có thể chọn lại thư mục.';
+  }
+  setAndroidDocsFolderNotice(message, permissionMode);
+
+  const stored = state.docsNotes ?? {};
+  const backup = state.docsNotesBackup;
+  const recoverBackup = backup?.notes && backup.at > (state.docsLastRecoveredBackup || 0);
+  const notes = mergeAndroidNotes([
+    { notes: stored },
+    { notes: recoverBackup ? backup.notes : null },
+    { notes: bundled },
+    { notes: snapshot?.notes, preferOnTie: !state.docsDirty },
+  ], tombstones);
+  const recovery = recoverBackup ? { docsLastRecoveredBackup: backup.at } : {};
+  return { folder, snapshot, stored, notes, tombstones, recovery, dirty: state.docsDirty };
+}
+
+async function syncAndroidNotesToFolder({ folder, snapshot, notes, tombstones }) {
+  if (!snapshot || snapshot.backupUnreadable) return;
+  try {
+    if ((await folder.queryPermission({ mode: 'readwrite' })) !== 'granted') {
+      setAndroidDocsFolderNotice('Đã lưu trên Chrome. Cấp quyền ghi để đồng bộ thư mục.', 'readwrite');
+      return;
+    }
+    await writeAndroidDocsFolder(folder, snapshot, notes, tombstones);
+    await chrome.storage.local.set({ docsDirty: false });
+  } catch (_) {
+    setAndroidDocsFolderNotice('Đã lưu trên Chrome nhưng chưa ghi được vào thư mục.');
+  }
+}
+
+async function refreshAndroidDocs({ seedFolder = false } = {}) {
+  try {
+    await navigator.locks.request('android-docs-notes', async () => {
+      const data = await readAndroidNotesSources();
+      const changed = JSON.stringify(data.notes) !== JSON.stringify(data.stored);
+      if (changed || data.recovery.docsLastRecoveredBackup) {
+        await chrome.storage.local.set({ docsNotes: data.notes, ...data.recovery });
+        delete $('adoc-list').dataset.sig;
+      }
+      await renderAndroidDocs();
+      const emptyFolder = data.snapshot && !Object.keys(data.snapshot.notes ?? {}).length;
+      if (data.dirty || (seedFolder && emptyFolder)) await syncAndroidNotesToFolder(data);
     });
+  } catch (_) {
+    setAndroidDocsFolderNotice('Không nạp được ghi chú từ bộ nhớ Chrome.');
   }
-  const idbGet = (k) => idbReq('readonly',  (s) => s.get(k));
-  const idbSet = (k, v) => idbReq('readwrite', (s) => s.put(v, k));
+}
 
-  function updateDirBtn() {
-    const b = $('docs-dir-btn');
-    if (!b) return;
-    if (!dirHandle) { b.textContent = '📂 Thư mục'; b.className = 'btn btn-sm'; b.title = 'Chọn thư mục lưu android_docs.md'; }
-    else if (dirNeedsGrant) { b.textContent = '📂 Cấp quyền'; b.className = 'btn btn-sm docs-dir-warn'; b.title = 'Bấm để cấp lại quyền ghi vào thư mục'; }
-    else { b.textContent = '📂 ✓'; b.className = 'btn btn-sm docs-dir-on'; b.title = `Đang tự lưu vào thư mục đã chọn (${dirHandle.name})`; }
-  }
-
-  let dirInitDone = false;
-  docsDirState = () => (!dirInitDone ? 'pending' : !dirHandle ? 'none' : dirNeedsGrant ? 'grant' : 'ok');
-  async function initDirHandle() {
-    if (!window.showDirectoryPicker) return;
-    try {
-      dirHandle = (await idbGet('androidDocsDir')) || null;
-      if (dirHandle) {
-        dirOutOfSync = !!(await chrome.storage.local.get('docsDirty')).docsDirty;
-        dirNeedsGrant = (await dirHandle.queryPermission({ mode: 'readwrite' })) !== 'granted';
-        if (!dirNeedsGrant) await docsResyncFromFolder();   // thư mục là nguồn chính
-      }
-    } catch (_) { dirHandle = null; }
-    dirInitDone = true;
-    updateDirBtn();
-    if (typeof renderAdocGrantBar === 'function') renderAdocGrantBar();
-  }
-
-  async function pickOrGrantDir() {
-    try {
-      // Đã chọn folder & còn quyền → ĐỌC LẠI từ thư mục (thư mục là nguồn chính),
-      // KHÔNG ghi đè thư mục bằng dữ liệu app.
-      if (dirHandle && !dirNeedsGrant) {
-        const n = await docsResyncFromFolder();
-        flash($('docs-dir-btn'), n == null ? '✕ lỗi' : `✓ ${n} ghi chú`);
-        return;
-      }
-      // Đã chọn folder nhưng mất quyền → xin lại rồi đọc lại (KHÔNG ghi đè thư mục)
-      if (dirHandle && dirNeedsGrant) {
-        const p = await dirHandle.requestPermission({ mode: 'readwrite' });
-        if (p === 'granted') {
-          dirNeedsGrant = false; updateDirBtn();
-          const n = await docsResyncFromFolder();
-          flash($('docs-dir-btn'), n == null ? '✕ lỗi' : '✓ đã đọc lại');
-          return;
-        }
-      }
-      // Chưa có folder → mở hộp thoại chọn
-      if (!window.showDirectoryPicker) { setStatus('Trình duyệt không hỗ trợ chọn thư mục', true); return; }
-      const h = await window.showDirectoryPicker({ id: 'android-docs', mode: 'readwrite' });
-      if ((await h.requestPermission({ mode: 'readwrite' })) !== 'granted') return;
-      dirHandle = h; dirNeedsGrant = false;
-      await idbSet('androidDocsDir', h);
-      updateDirBtn();
-      const n = await docsResyncFromFolder({ seedIfEmpty: true });   // nạp note có sẵn trong thư mục; thư mục trống thì giữ dữ liệu app
-      if (n === 0) await doExportMarkdown();      // thư mục mới, trống → seed từ dữ liệu app
-      flash($('docs-dir-btn'), '✓ đã lưu');
-    } catch (_) { /* user huỷ hộp thoại */ }
-  }
-
-  async function dirWriteFile(name, text) {
-    const fh = await dirHandle.getFileHandle(name, { create: true });
-    const w  = await fh.createWritable();
-    await w.write(text);
-    await w.close();
-  }
-  async function dirReadFile(name) {
-    try {
-      const fh = await dirHandle.getFileHandle(name);
-      return await (await fh.getFile()).text();
-    } catch (_) { return null; }
-  }
-
-  // Markdown cho MỘT note — metadata để khôi phục + body là các block xen kẽ
-  function oneNoteMarkdown(n, key) {
-    const docName = key.split('::')[0];
-    const t = new Date(n.ts || Date.now());
-    const meta = {
-      v: 2, id: String(n.id), docKey: key, doc: docName,
-      page: n.page, ts: n.ts || Date.now(),
-      quote: n.quote || '', xr: n.xr ?? 0.9, yr: n.yr ?? 0.05,
-    };
-    if (n.title) meta.title = n.title;
-    if (typeof n.ord === 'number') meta.ord = n.ord;   // thứ tự kéo-thả
-    let md = `<!--android-docs\n${JSON.stringify(meta)}\n-->\n\n`;
-    md += `# ${((n.title || n.quote) ? String(n.title || n.quote) : '(không có trích dẫn)').replace(/\s*\n\s*/g, ' ')}\n\n`;
-    md += `> ${docName} · trang ${n.page} · ${t.toLocaleString('vi-VN')}\n\n`;
-    md += `<!--body-->\n\n`;
-    for (const b of notesToBlocks(n)) {
-      if (b.type === 'image') md += `<img src="${b.src}" width="480">\n\n`;
-      else if (b.value && b.value.trim()) md += `${trimNL(b.value)}\n\n`;
-    }
-    return md;
-  }
-
-  // Dựng lại note (kèm blocks) từ nội dung 1 file .md
-  function parseNoteMd(text) {
-    const m = text.match(/<!--android-docs\s*([\s\S]*?)-->/);
-    if (!m) return null;
-    let meta;
-    try { meta = JSON.parse(m[1].trim()); } catch (_) { return null; }
-    if (!meta.id || !meta.docKey) return null;
-
-    let body = text.slice(m.index + m[0].length);
-    const bi = body.indexOf('<!--body-->');
-    if (bi >= 0) {
-      body = body.slice(bi + '<!--body-->'.length);
+async function updateAndroidNotes(update) {
+  return navigator.locks.request('android-docs-notes', async () => {
+    const data = await readAndroidNotesSources();
+    if (!update(data.notes, data.tombstones)) return false;
+    await chrome.storage.local.set({
+      docsNotes: data.notes,
+      docsTombstones: data.tombstones,
+      docsDirty: true,
+      ...data.recovery,
+    });
+    delete $('adoc-list').dataset.sig;
+    if (data.folder) {
+      await syncAndroidNotesToFolder(data);
     } else {
-      // định dạng cũ (v1): bỏ heading + blockquote + marker ảnh
-      body = body.replace(/^\s*#[^\n]*\n/, '').replace(/^\s*>[^\n]*\n/, '');
-      body = body.replace(/\n?<!--images-->\n?/, '\n');
-    }
-
-    // Tách body thành blocks: dòng <img data:> là block ảnh, phần còn lại gộp thành block text
-    const blocks = [];
-    let buf = [];
-    const flush = () => { const v = trimNL(buf.join('\n')); if (v.trim()) blocks.push({ type: 'text', value: v }); buf = []; };
-    for (const line of body.split('\n')) {
-      const im = line.match(/^\s*<img\s+src="(data:[^"]+)"[^>]*>\s*$/);
-      if (im) { flush(); blocks.push({ type: 'image', src: im[1] }); }
-      else buf.push(line);
-    }
-    flush();
-
-    const out = {
-      id: String(meta.id), docKey: meta.docKey,
-      page: meta.page || 1, quote: meta.quote || '',
-      title: meta.title || '',
-      blocks,
-      text: blocksToText(blocks),
-      images: blocksToImages(blocks),
-      ts: meta.ts || Date.now(),
-      xr: typeof meta.xr === 'number' ? meta.xr : 0.9,
-      yr: typeof meta.yr === 'number' ? meta.yr : 0.05,
-    };
-    if (typeof meta.ord === 'number') out.ord = meta.ord;
-    return out;
-  }
-
-  // Ghi vào thư mục: android_docs.json (khôi phục) + mỗi note 1 file note-<id>.md
-  // Tên file .md theo đoạn text đã bôi đen (quote)
-  function noteSlug(n) {
-    let s = String(n.title || n.quote || '')
-      .replace(/[\/\\:*?"<>| -]/g, ' ')   // ky tu cam -> space, GIU chu & khoang trang
-      .replace(/\s+/g, ' ')
-      .replace(/^[.\s]+/, '')
-      .slice(0, 80)
-      .replace(/[.\s]+$/, '')
-      .trim();
-    return s || ('note-' + n.id);
-  }
-
-  async function syncFolder() {
-    if (!dirHandle) return false;
-    if ((await dirHandle.queryPermission({ mode: 'readwrite' })) !== 'granted') {
-      dirNeedsGrant = true; updateDirBtn();
-      return false;
-    }
-    dirNeedsGrant = false;
-    dirBusy = true;
-    const seqAtStart = notesSeq;
-    try {
-      const ok = await syncFolderInner();
-      if (ok && notesSeq === seqAtStart) setDirty(false);   // đã đẩy hết thay đổi cục bộ ra đĩa
-      return ok;
-    } finally {
-      dirBusy = false;
-      lastLocalWrite = Date.now();
-    }
-  }
-  async function syncFolderInner() {
-    const { docsNotes = {} } = await chrome.storage.local.get('docsNotes');
-
-    await dirWriteFile('android_docs.json', JSON.stringify(docsNotes, null, 2));
-    try { await dirHandle.removeEntry('android_docs.md'); } catch (_) {}  // bỏ file gộp cũ
-
-    // Ghi mỗi note = 1 file .md, tên = đoạn bôi đen (trùng tên thì thêm " (2)", …)
-    const usedLower = new Set();
-    const wantFiles = new Set();
-    for (const [key, arr] of Object.entries(docsNotes)) {
-      if (!Array.isArray(arr)) continue;
-      for (const n of arr) {
-        const base = noteSlug(n);
-        let name = `${base}.md`, i = 2;
-        while (usedLower.has(name.toLowerCase())) name = `${base} (${i++}).md`;
-        usedLower.add(name.toLowerCase());
-        wantFiles.add(name);
-        await dirWriteFile(name, oneNoteMarkdown(n, key));
-      }
-    }
-
-    // Xoá file .md CỦA MÌNH (có metadata) không còn trong danh sách
-    try {
-      for await (const [name, h] of dirHandle.entries()) {
-        if (h.kind !== 'file' || !name.toLowerCase().endsWith('.md')) continue;
-        if (wantFiles.has(name) || name === 'android_docs.md') continue;
-        const txt = await (await h.getFile()).text().catch(() => '');
-        // Chỉ xoá file note HỢP LỆ mà storage không còn, và chỉ khi chắc chắn đó là do người dùng xoá
-        // (đã đọc thư mục phiên này, hoặc chính note đó vừa bị xoá). File lỗi/không parse được → để yên.
-        const pn = txt.includes('<!--android-docs') ? parseNoteMd(txt) : null;
-        if (pn && (restoredOnce || docsDeletedIds.has(String(pn.id)))) await dirHandle.removeEntry(name);
-      }
-    } catch (_) {}
-    return true;
-  }
-
-  const countNotes = (obj) =>
-    obj ? Object.values(obj).reduce((s, a) => s + (Array.isArray(a) ? a.length : 0), 0) : 0;
-
-  // Khôi phục note khi storage trống (sau khi xoá / cài lại extension).
-  // Ưu tiên dựng lại từ các file .md (có metadata), fallback android_docs.json.
-  let restoredOnce = false;
-  async function restoreFromFolder(force = false) {
-    if (!dirHandle || (restoredOnce && !force)) return 0;
-    if (dirBusy || Date.now() - lastLocalWrite < 3000) return 0;
-    try {
-      if ((await dirHandle.queryPermission({ mode: 'readwrite' })) !== 'granted') return 0;
-      const { docsNotes } = await chrome.storage.local.get('docsNotes');
-      if (countNotes(docsNotes) > 0 && !force) { restoredOnce = true; return 0; }
-
-      // 1) dựng lại từ mọi file .md có metadata <!--android-docs-->
-      const fromMd = {};
-      const seen = new Set();
-      let mdCount = 0;
-      try {
-        for await (const [name, h] of dirHandle.entries()) {
-          if (h.kind !== 'file' || !name.toLowerCase().endsWith('.md')) continue;
-          const p = parseNoteMd(await (await h.getFile()).text());
-          if (!p || seen.has(p.docKey + '|' + p.id)) continue;
-          seen.add(p.docKey + '|' + p.id);
-          (fromMd[p.docKey] = fromMd[p.docKey] || []).push(p);
-          mdCount++;
-        }
-      } catch (_) {}
-
-      let restore = null;
-      if (mdCount > 0) restore = fromMd;
-      else {
-        const raw = await dirReadFile('android_docs.json');
-        if (raw) { try { const j = JSON.parse(raw); if (countNotes(j) > 0) restore = j; } catch (_) {} }
-      }
-
-      restoredOnce = true;
-      if (!restore || countNotes(restore) === 0) return 0;
-      // Ép đọc lại khi storage đang có dữ liệu: KHÔNG ghi đè — gộp, bản mới hơn thắng, note chỉ có ở storage được giữ
-      if (countNotes(docsNotes) > 0) {
-        for (const [k, arr] of Object.entries(docsNotes)) {
-          if (!Array.isArray(arr)) continue;
-          const dst = restore[k] = Array.isArray(restore[k]) ? restore[k] : [];
-          for (const n of arr) {
-            const j = dst.findIndex((x) => String(x.id) === String(n.id));
-            if (j < 0) dst.push(n);
-            else if ((n.ts || 0) > (dst[j].ts || 0)) dst[j] = n;
-          }
-        }
-        setDirty(true);   // phần chỉ có ở storage cần được ghi ra thư mục
-      }
-      for (const k of Object.keys(restore)) restore[k].sort((a, b) => (a.ord ?? 9e15) - (b.ord ?? 9e15) || (a.ts || 0) - (b.ts || 0));
-      await chrome.storage.local.set({ docsNotes: restore });
-      const c = countNotes(restore);
-      setStatus(`Đã khôi phục ${c} ghi chú từ thư mục`);
-      if (docKey) { await loadNotes(); drawMarkers(); }
-      return c;
-    } catch (_) { return 0; }
-  }
-  // Android Docs gọi: nếu chưa có thư mục → mở hộp thoại chọn (đây là user-gesture),
-  // rồi khôi phục. Nếu đã có → ép đọc lại từ thư mục.
-  docsRequestRestore = async () => {
-    if (!dirHandle || dirNeedsGrant) await pickOrGrantDir();
-    else await restoreFromFolder(true);
-    const { docsNotes } = await chrome.storage.local.get('docsNotes');
-    return countNotes(docsNotes);
-  };
-  // Android Docs gọi khi list rỗng: thử khôi phục ngầm (chỉ khi đã có thư mục)
-  docsAutoRestore = () => restoreFromFolder(false);
-
-  // Thư mục là NGUỒN CHÍNH: đọc lại toàn bộ file .md có metadata rồi thay thế
-  // docsNotes bằng ĐÚNG tập đó. Gọi mỗi lần mở tab Docs / Android Docs.
-  //  - Sửa nội dung file .md bằng tay  → được phản ánh vào extension
-  //  - Xoá bớt file .md                → note tương ứng biến mất
-  //  - Xoá HẾT file .md                → tab Android Docs trống theo
-  //  - Mất quyền / lỗi đọc thư mục     → GIỮ NGUYÊN storage (không xoá nhầm)
-  //  Trả về: số ghi chú đọc được từ thư mục (>=0), hoặc null nếu không đọc được
-  //  (chưa có thư mục / mất quyền / lỗi) → khi null thì KHÔNG đụng vào storage.
-  docsResyncFromFolder = async (opts = {}) => {
-    if (!dirHandle || dirNeedsGrant) return null;
-    // Đang ghi ra thư mục / vừa ghi xong < 3s → storage là bản mới nhất, đừng đọc đè lại
-    if (dirBusy || Date.now() - lastLocalWrite < 3000) return null;
-    try {
-      if ((await dirHandle.queryPermission({ mode: 'readwrite' })) !== 'granted') {
-        dirNeedsGrant = true; updateDirBtn();
-        return null;
-      }
-    } catch (_) { return null; }
-
-    const startSeq = notesSeq;
-    const fromMd = {};
-    const seen = new Set();
-    let enumerated = false;
-    try {
-      for await (const [name, h] of dirHandle.entries()) {
-        if (h.kind !== 'file' || !name.toLowerCase().endsWith('.md')) continue;
-        const p = parseNoteMd(await (await h.getFile()).text());
-        if (!p || seen.has(p.docKey + '|' + p.id)) continue;
-        seen.add(p.docKey + '|' + p.id);
-        (fromMd[p.docKey] = fromMd[p.docKey] || []).push(p);
-      }
-      enumerated = true;               // duyệt hết thư mục, không lỗi
-    } catch (_) { return null; }       // lỗi giữa chừng → không đụng vào storage
-    if (!enumerated) return null;
-
-    // Trong lúc đọc thư mục (có thể lâu vì ảnh base64) người dùng vừa thêm/sửa note →
-    // bản đọc được đã CŨ, ghi đè sẽ làm mất note mới. Bỏ qua, lần sau sẽ đẩy ra đĩa trước.
-    if (notesSeq !== startSeq) return null;
-
-    restoredOnce = true;
-    const { docsNotes: cur = {} } = await chrome.storage.local.get('docsNotes');
-
-    // GỘP storage với thư mục theo từng note (id): bản MỚI hơn (ts) thắng, nên dùng chung 1 thư mục
-    // giữa nhiều Chrome / profile không bị bản cũ ghi đè bản mới.
-    //  - Note chỉ có ở thư mục      → lấy về (trừ note vừa bị chính mình xoá)
-    //  - Note chỉ có ở storage      → giữ nếu storage đang có thay đổi chưa ghi ra thư mục / vừa lưu < 15s
-    //                                 (còn lại coi như đã bị xoá ở nơi khác → bỏ)
-    //  - Storage mới hơn thư mục    → giữ storage và ghi ra thư mục sau đó
-    const now = Date.now();
-    const dirty = dirOutOfSync;
-    let needPush = false;
-    const merged = {};
-    for (const k of new Set([...Object.keys(cur), ...Object.keys(fromMd)])) {
-      const F = fromMd[k] || [];
-      const C = Array.isArray(cur[k]) ? cur[k] : [];
-      const out = [];
-      for (const f of F) {
-        if (docsDeletedIds.has(String(f.id))) { needPush = true; continue; }   // đã xoá ở đây → file sẽ bị dọn
-        const c = C.find((x) => String(x.id) === String(f.id));
-        if (c && (c.ts || 0) > (f.ts || 0)) { out.push(c); needPush = true; }
-        else out.push(f);
-      }
-      for (const c of C) {
-        if (F.some((x) => String(x.id) === String(c.id))) continue;
-        if (dirty || now - (c.ts || 0) < 15000) { out.push(c); needPush = true; }
-      }
-      if (out.length) merged[k] = out;
-    }
-    for (const k of Object.keys(fromMd)) delete fromMd[k];
-    Object.assign(fromMd, merged);
-    for (const k of Object.keys(fromMd)) fromMd[k].sort((a, b) => (a.ord ?? 9e15) - (b.ord ?? 9e15) || (a.ts || 0) - (b.ts || 0));
-    const total = Object.values(fromMd).reduce((s, a) => s + a.length, 0);
-
-    // Thư mục MỚI chọn mà trống (seedIfEmpty) → KHÔNG xoá dữ liệu của app; để caller seed từ storage
-    if (total === 0 && opts.seedIfEmpty && countNotes(cur) > 0) return 0;
-
-    // Thư mục không còn file note → xoá luôn android_docs.json để phiên sau không hồi sinh
-    if (total === 0) {
-      try { await dirHandle.removeEntry('android_docs.json'); } catch (_) {}
-    }
-
-    // Chỉ ghi đè khi NỘI DUNG thật sự khác (bỏ qua khác biệt thứ tự field JSON)
-    const proj = (o) => JSON.stringify(Object.entries(o).map(([k, a]) => [k,
-      (Array.isArray(a) ? a : []).map((n) =>
-        `${n.id}|${n.ts || 0}|${n.ord ?? ''}|${(n.quote || '').length}|${(n.title || '').length}|${(n.text || '').length}|${(n.images || []).length}|${n.page}`)]));
-    if (proj(cur) !== proj(fromMd)) {
-      if (notesSeq !== startSeq) return null;
-      // Sắp ghi đè storage bằng bản từ thư mục: nếu làm mất note nào thì lưu bản sao trước (docsNotesBackup)
-      const lost = Object.entries(cur).some(([k, arr]) => Array.isArray(arr) && arr.some((n) =>
-        !(fromMd[k] || []).some((x) => String(x.id) === String(n.id))));
-      if (lost) { try { await chrome.storage.local.set({ docsNotesBackup: { at: Date.now(), notes: cur } }); } catch (_) {} }
-      resyncWriting = true;
-      try { await chrome.storage.local.set({ docsNotes: fromMd }); }
-      finally { setTimeout(() => { resyncWriting = false; }, 0); }
-      if (docKey) { await loadNotes(); drawMarkers(); }
-    }
-    // Storage có phần mới hơn / chỉ có ở storage → đẩy ra thư mục (sau khi đã gộp, không mất bản nào)
-    if (needPush || dirty) await syncFolder().catch(() => {});
-    return total;
-  };
-
-  async function doExportMarkdown() {
-    // 1) Có thư mục đã cấp quyền → ghi per-note files + json, KHÔNG tải, KHÔNG thông báo
-    if (await syncFolder().catch(() => false)) return true;
-
-    // 2) Đã chọn thư mục nhưng mất quyền → không tải file, chờ bấm "Cấp quyền"
-    if (dirHandle) { updateDirBtn(); return false; }
-
-    // 3) Chưa chọn thư mục bao giờ → tải 1 file tổng hợp (fallback dùng ngay)
-    const { docsNotes = {} } = await chrome.storage.local.get('docsNotes');
-    const md = notesToMarkdown(docsNotes);
-    try {
+      // Giữ định dạng xuất tổng hợp cũ khi người dùng chưa chọn thư mục.
+      const md = notesToMarkdown(data.notes);
       const url = URL.createObjectURL(new Blob([md], { type: 'text/markdown' }));
-      await chrome.downloads.download({ url, filename: 'android_docs.md', conflictAction: 'overwrite', saveAs: false });
-      setTimeout(() => URL.revokeObjectURL(url), 60000);
-    } catch (_) {
-      chrome.runtime.sendMessage({
-        type: 'DOWNLOAD_DATA_URL',
-        dataUrl: 'data:text/markdown;charset=utf-8,' + encodeURIComponent(md),
-        filename: 'android_docs.md',
-        conflictAction: 'overwrite',
-      });
-    }
-    return false;
-  }
-
-  let mdSaveT = null;
-  function scheduleExportMarkdown() {
-    clearTimeout(mdSaveT);
-    mdSaveT = setTimeout(() => { doExportMarkdown().catch(() => {}); }, 600);
-  }
-
-  // Được tab "Android document" gọi khi nó thêm/sửa/xoá/gắn note.
-  // Ghi THẲNG ra thư mục (await) — nếu chỉ debounce thì lúc quay lại tab CV,
-  // docsResyncFromFolder có thể đọc lại bản .md cũ và ghi đè mất thay đổi.
-  onDocsNotesChanged = async () => {
-    lastLocalWrite = Date.now();   // chặn resync đè lên ngay khi vừa lưu
-    setDirty(true);                // storage vừa đổi, coi như chưa chắc đã ghi ra thư mục
-    if (docKey) { await loadNotes(); drawMarkers(); }
-    clearTimeout(mdSaveT);
-    await doExportMarkdown().catch(() => {});   // ghi thành công sẽ tự xoá cờ dirOutOfSync
-  };
-  docsGetKey = () => docKey;
-
-  // Tab CV hiện lại sau khi ở tab khác → vẽ lại pin nếu lần vẽ trước bị bỏ qua
-  // (hoặc luôn vẽ lại khi đang mở PDF, cho chắc). Đợi 1 frame để layout có kích thước.
-  docsRedrawMarkers = () => {
-    if (currentKind !== 'pdf' || !pdfDoc) return;
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => { if (markersStale || activeTabId === 'docs') drawMarkers(); });
-    });
-  };
-
-  function showDropzone() {
-    viewer.classList.add('hidden');
-    dropzone.classList.remove('hidden');
-    content.innerHTML = '';
-    hidePops();
-    pdfDoc = null; pdfBuffer = null; currentKind = null;
-    docKey = null; docNotes = [];
-    if (lastFileHandle) showReopenButton(lastFileHandle);   // vẫn cho lối tắt mở lại
-  }
-
-  // ---------- Chọn file + tự mở lại file gần nhất ----------
-  let reopenBtn = null;
-
-  // Mở hộp thoại chọn file. Ưu tiên showOpenFilePicker để lấy handle (nhớ được),
-  // fallback về <input type=file> nếu trình duyệt không hỗ trợ.
-  async function pickDocFile() {
-    if (window.showOpenFilePicker) {
-      let picked;
       try {
-        [picked] = await window.showOpenFilePicker({
-          id: 'docs-file',
-          types: [{
-            description: 'PDF / Word',
-            accept: {
-              'application/pdf': ['.pdf'],
-              'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ['.docx'],
-            },
-          }],
-        });
-      } catch (_) { return; }   // user huỷ
-      try {
-        const f = await picked.getFile();
-        await loadFile(f, picked);
-      } catch (_) { setStatus('Không đọc được file', true); }
-      return;
-    }
-    fileInput.click();
-  }
-
-  function showReopenButton(h) {
-    if (!reopenBtn) {
-      reopenBtn = document.createElement('button');
-      reopenBtn.className = 'btn btn-sm';
-      reopenBtn.id = 'docs-reopen';
-      reopenBtn.style.marginTop = '12px';
-      reopenBtn.addEventListener('click', async (e) => {
-        e.stopPropagation();   // đừng để bubble lên dropzone (mở hộp thoại chọn file)
-        try {
-          if ((await h.requestPermission({ mode: 'read' })) !== 'granted') return;
-          const f = await h.getFile();
-          await loadFile(f, h);
-        } catch (_) { setStatus('File không còn ở vị trí cũ', true); }
-      });
-      dropzone.appendChild(reopenBtn);
-    }
-    reopenBtn.textContent = '📄 Mở lại: ' + h.name;
-    reopenBtn.classList.remove('hidden');
-  }
-
-  // Vào tab Docs mà chưa có tài liệu → tự mở lại file gần nhất (nếu còn quyền),
-  // không thì hiện nút "Mở lại: <tên file>" (bấm 1 cái = user gesture để xin quyền).
-  async function maybeReopenLastFile() {
-    if (currentKind) return false;                 // đã có tài liệu → để showTab tự resync thư mục
-    if (!lastFileHandle) {
-      try { lastFileHandle = (await idbGet('lastDocFile')) || null; } catch (_) {}
-    }
-    const h = lastFileHandle;
-    if (!h) return false;
-
-    let perm = 'prompt';
-    try { perm = await h.queryPermission({ mode: 'read' }); } catch (_) { return false; }
-    // Chưa được cấp → thử xin luôn (thường đang trong user-gesture do bấm sang tab Docs)
-    if (perm !== 'granted') {
-      try { perm = await h.requestPermission({ mode: 'read' }); } catch (_) { perm = 'prompt'; }
-    }
-    if (perm !== 'granted') { showReopenButton(h); return false; }   // hết cách → nút bấm tay
-
-    try { const f = await h.getFile(); await loadFile(f, h); return true; }
-    catch (_) { lastFileHandle = null; idbSet('lastDocFile', null).catch(() => {}); return false; }
-  }
-  docsMaybeReopen = maybeReopenLastFile;
-
-  async function loadFile(file, handle = null) {
-    if (!file) return;
-
-    // Nhớ file để lần sau tự mở lại (chỉ khi mở qua File System Access → có handle)
-    if (handle) {
-      lastFileHandle = handle;
-      idbSet('lastDocFile', handle).catch(() => {});
-    }
-    if (reopenBtn) reopenBtn.classList.add('hidden');
-
-    const name  = file.name.toLowerCase();
-    const isPdf  = file.type === 'application/pdf' || name.endsWith('.pdf');
-    const isDocx = name.endsWith('.docx') || file.type.includes('wordprocessingml');
-    const isDoc  = name.endsWith('.doc');
-
-    dropzone.classList.add('hidden');
-    viewer.classList.remove('hidden');
-    filenameEl.textContent = file.name;
-    content.innerHTML = '';
-    hidePops();
-    pdfDoc = null; pdfBuffer = null;
-    zoom = 1; updateZoomLabel();
-    docKey = `${file.name}::${file.size}`;
-    setStatus('Đang mở…');
-
-    try {
-      await docsResyncFromFolder();   // thư mục là nguồn chính
-      await loadNotes();
-      if (isPdf) {
-        currentKind = 'pdf';
-        pdfBuffer = await file.arrayBuffer();
-        await renderPdf();
-      } else if (isDocx) {
-        currentKind = 'docx';
-        const buf = await file.arrayBuffer();
-        await renderDocx(buf);
-      } else if (isDoc) {
-        setStatus('File .doc (Word cũ) chưa hỗ trợ — hãy lưu lại thành .docx', true);
-      } else {
-        setStatus('Định dạng không hỗ trợ — chỉ PDF và DOCX', true);
-      }
-    } catch (e) {
-      setStatus('Lỗi: ' + (e && e.message ? e.message : e), true);
-    }
-  }
-
-  async function renderPdf() {
-    if (!window.pdfjsLib) return setStatus('Thiếu thư viện pdf.js', true);
-    if (pdfRendering) { pdfRenderAgain = true; return; }   // tránh render chồng nhau
-    pdfRendering = true;
-    const fontGen = ++markerFontGen;   // huỷ mọi lần vẽ lại marker còn treo từ render cũ
-    try {
-      if (!pdfDoc) {
-        pdfDoc = await pdfjsLib.getDocument({
-          data: pdfBuffer.slice(0),
-          isEvalSupported: false,
-          standardFontDataUrl: chrome.runtime.getURL('lib/standard_fonts/'),
-        }).promise;
-      }
-
-      const dpr   = window.devicePixelRatio || 1;
-      lastRenderW = content.clientWidth;
-      const baseW = Math.max(220, lastRenderW - 32);
-
-      // Dựng toàn bộ trang vào fragment rồi swap 1 lần → không giật, không nhảy scroll
-      const frag = document.createDocumentFragment();
-      for (let i = 1; i <= pdfDoc.numPages; i++) {
-        const page       = await pdfDoc.getPage(i);
-        const natural    = page.getViewport({ scale: 1 });
-        const scale      = (baseW / natural.width) * zoom;
-        const cssVp      = page.getViewport({ scale });
-        const rasterVp   = page.getViewport({ scale: scale * dpr });
-
-        const wrap = document.createElement('div');
-        wrap.className = 'pdf-page-wrap';
-        wrap.dataset.page = String(i);
-        wrap.style.width  = cssVp.width  + 'px';
-        wrap.style.height = cssVp.height + 'px';
-
-        const canvas = document.createElement('canvas');
-        canvas.className = 'pdf-page';
-        canvas.width  = rasterVp.width;
-        canvas.height = rasterVp.height;
-        canvas.style.width  = cssVp.width  + 'px';
-        canvas.style.height = cssVp.height + 'px';
-        wrap.appendChild(canvas);
-
-        const textLayer = document.createElement('div');
-        textLayer.className = 'textLayer';
-        textLayer.style.setProperty('--scale-factor', String(scale));
-        wrap.appendChild(textLayer);
-
-        const noteLayer = document.createElement('div');
-        noteLayer.className = 'pdf-note-layer';
-        wrap.appendChild(noteLayer);
-
-        frag.appendChild(wrap);
-
-        await page.render({ canvasContext: canvas.getContext('2d'), viewport: rasterVp }).promise;
-        const tc = await page.getTextContent();
-        await pdfjsLib.renderTextLayer({
-          textContentSource: tc, container: textLayer, viewport: cssVp, textDivs: [],
-        }).promise;
-        setStatus(`Đang render ${i}/${pdfDoc.numPages}…`);
-      }
-
-      const ratio = content.scrollHeight ? content.scrollTop / content.scrollHeight : 0;
-      content.replaceChildren(frag);
-      content.scrollTop = ratio * content.scrollHeight;   // giữ nguyên vị trí đang xem
-      drawMarkers();
-      // Lần đầu sau khi cài extension, font nhúng của PDF (và standard fonts) chưa
-      // nằm trong cache → text layer còn dàn bằng font dự phòng, getClientRects()
-      // trả sai toạ độ nên pin/tô sáng bị lệch. Tắt/bật lại extension thì font đã
-      // cache nên đúng. Vẽ lại marker sau khi font settle để lần đầu cũng đúng.
-      if (document.fonts && document.fonts.status !== 'loaded') {
-        document.fonts.ready.then(() => {
-          if (fontGen !== markerFontGen) return;        // đã có render mới hơn
-          requestAnimationFrame(() => { if (fontGen === markerFontGen) drawMarkers(); });
-        });
-      }
-      setStatus('');
-    } finally {
-      pdfRendering = false;
-      if (pdfRenderAgain) { pdfRenderAgain = false; renderPdf(); }
-    }
-  }
-
-  async function renderDocx(buf) {
-    if (!window.docx) return setStatus('Thiếu thư viện docx-preview', true);
-    content.innerHTML = '';
-    await window.docx.renderAsync(buf, content, null, {
-      className: 'docx',
-      inWrapper: true,
-      breakPages: true,
-      renderHeaders: true,
-      renderFooters: true,
-      renderFootnotes: true,
-      renderEndnotes: true,
-    });
-    applyDocxZoom();
-    setStatus('');
-  }
-
-  function applyDocxZoom() {
-    const w = content.querySelector('.docx-wrapper');
-    if (w) w.style.zoom = zoom;   // Chrome: reflow đúng, scrollbar chuẩn
-  }
-
-  async function setZoom(z) {
-    zoom = Math.min(3, Math.max(0.4, Math.round(z * 100) / 100));
-    updateZoomLabel();
-    hidePops();
-    if (currentKind === 'pdf') await renderPdf();
-    else if (currentKind === 'docx') applyDocxZoom();
-  }
-
-  // ---------- Đánh dấu đoạn có ghi chú trên trang PDF ----------
-  // Không còn icon 💬. Tô sáng đúng đoạn text đã bôi đen; bấm 1 phát →
-  // sang tab Android Docs và mở ghi chú đó.
-  function findQuoteRects(wrap, quote) {
-    const q = (quote || '').replace(/\s+/g, ' ').trim();
-    if (!q) return null;
-    const tl = wrap.querySelector('.textLayer');
-    if (!tl) return null;
-
-    const walker = document.createTreeWalker(tl, NodeFilter.SHOW_TEXT);
-    let hay = '';
-    const segs = [];
-    for (let node; (node = walker.nextNode()); ) {
-      const norm = node.nodeValue.replace(/\s+/g, ' ');
-      if (!norm) continue;
-      segs.push({ node, gStart: hay.length, len: norm.length });
-      hay += norm;
-    }
-    const idx = hay.indexOf(q);
-    if (idx === -1) return null;
-
-    const locate = (g) => {
-      for (const s of segs) {
-        if (g <= s.gStart + s.len) {
-          return { node: s.node, offset: Math.min(s.node.nodeValue.length, Math.max(0, g - s.gStart)) };
-        }
-      }
-      const last = segs[segs.length - 1];
-      return { node: last.node, offset: last.node.nodeValue.length };
-    };
-
-    const a = locate(idx), b = locate(idx + q.length);
-    const range = document.createRange();
-    try { range.setStart(a.node, a.offset); range.setEnd(b.node, b.offset); }
-    catch (_) { return null; }
-    return [...range.getClientRects()].filter((r) => r.width > 0.5 && r.height > 0.5);
-  }
-
-  let markersStale = false;   // đã bỏ qua 1 lần vẽ vì tab CV đang ẩn → cần vẽ lại
-
-  function drawMarkers() {
-    // Tab CV đang ẩn (ở tab Android Docs bấm "Tải lại" cũng gọi tới đây) →
-    // getBoundingClientRect()/getClientRects() đều = 0 nên findQuoteRects rỗng,
-    // mọi note rơi xuống nhánh "chấm" đặt theo xr/yr → pin sai chỗ, lại còn ghi
-    // đè marker đúng. Bỏ qua, đánh dấu để vẽ lại khi quay về tab CV.
-    if (!content.clientWidth || content.offsetParent === null) { markersStale = true; return; }
-    markersStale = false;
-    content.querySelectorAll('.pdf-note-layer').forEach((l) => { l.innerHTML = ''; });
-    for (const n of docNotes) {
-      const wrap = content.querySelector(`.pdf-page-wrap[data-page="${n.page}"]`);
-      if (!wrap) continue;
-      const layer = wrap.querySelector('.pdf-note-layer');
-      const wr = wrap.getBoundingClientRect();
-      const open = (e) => { e.stopPropagation(); goToAndroidNote(n); };
-      const rects = findQuoteRects(wrap, n.quote);
-
-      if (rects && rects.length && wr.width && wr.height) {
-        // Chỉ phủ mép dưới của dòng (~38%) → phần trên vẫn bôi đen được để tạo note mới
-        const BAND = 0.38;
-        for (const r of rects) {
-          const hl = document.createElement('div');
-          hl.className = 'docs-note-hl';
-          hl.style.left   = ((r.left - wr.left) / wr.width * 100) + '%';
-          hl.style.top    = ((r.top  - wr.top + r.height * (1 - BAND)) / wr.height * 100) + '%';
-          hl.style.width  = (r.width / wr.width * 100) + '%';
-          hl.style.height = (r.height * BAND / wr.height * 100) + '%';
-          hl.title = 'Mở ghi chú trong Android Docs';
-          hl.addEventListener('click', open);
-          layer.appendChild(hl);
-        }
-      } else {
-        // Không khớp được đoạn text (xuống dòng, gạch nối…) → chấm nhỏ ở vị trí đã lưu
-        const dot = document.createElement('div');
-        dot.className = 'docs-note-hl docs-note-hl-dot';
-        dot.style.left = (n.xr * 100) + '%';
-        dot.style.top  = (n.yr * 100) + '%';
-        dot.title = (n.quote ? '“' + n.quote.slice(0, 50) + '”' : 'Ghi chú') + ' — mở trong Android Docs';
-        dot.addEventListener('click', open);
-        layer.appendChild(dot);
+        await chrome.downloads.download({ url, filename: 'android_docs.md', conflictAction: 'overwrite', saveAs: false });
+      } catch (_) {
+        chrome.runtime.sendMessage({
+          type: 'DOWNLOAD_DATA_URL',
+          dataUrl: 'data:text/markdown;charset=utf-8,' + encodeURIComponent(md),
+          filename: 'android_docs.md',
+          conflictAction: 'overwrite',
+        }).catch(() => {});
+      } finally {
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
       }
     }
-  }
-
-  function goToAndroidNote(n) {
-    adocPendingOpen = { docKey, id: String(n.id), fromCV: true };
-    hidePops();
-    showTab('androiddocs');
-  }
-
-  // ---------- Chọn text → thanh công cụ Copy / Note ----------
-  function selectionInfo() {
-    const sel = window.getSelection();
-    if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
-    const range = sel.getRangeAt(0);
-    if (!content.contains(range.commonAncestorContainer)) return null;
-    const text = sel.toString().trim();
-    if (!text) return null;
-    const anchorEl = (range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement);
-    const wrap = anchorEl?.closest?.('.pdf-page-wrap')
-              || range.commonAncestorContainer.parentElement?.closest?.('.pdf-page-wrap') || null;
-    const inTextLayer = !!(anchorEl?.closest?.('.textLayer'));
-    return { text, rect: range.getBoundingClientRect(), wrap, inTextLayer };
-  }
-
-  function positionPop(el, anchorRect, preferBelow = true) {
-    el.classList.remove('hidden');
-    const vis = el.style.visibility;
-    el.style.visibility = 'hidden';
-    const w = el.offsetWidth, h = el.offsetHeight;
-    el.style.visibility = vis;
-    let x = anchorRect.left + (preferBelow ? 0 : anchorRect.width / 2 - w / 2);
-    let y = preferBelow ? anchorRect.bottom + 8 : anchorRect.top - h - 8;
-    if (!preferBelow && y < 8) y = anchorRect.bottom + 8;
-    if (preferBelow && y + h > window.innerHeight - 8) y = Math.max(8, anchorRect.top - h - 8);
-    x = Math.max(8, Math.min(x, window.innerWidth - w - 8));
-    el.style.left = x + 'px';
-    el.style.top  = y + 'px';
-  }
-
-  function updateSelTools() {
-    if (activeTabId !== 'docs') return;
-    const info = selectionInfo();
-    if (!info) { selTools.classList.add('hidden'); return; }
-    $('docs-sel-note').classList.toggle('hidden', !(info.inTextLayer && info.wrap));
-    positionPop(selTools, info.rect, false);
-  }
-
-  content.addEventListener('mouseup', () => setTimeout(updateSelTools, 0));
-  content.addEventListener('scroll', () => { selTools.classList.add('hidden'); noteView.classList.add('hidden'); }, { passive: true });
-
-  $('docs-sel-copy').addEventListener('click', async () => {
-    const info = selectionInfo();
-    if (!info) return;
-    try { await navigator.clipboard.writeText(info.text); flash($('docs-sel-copy'), '✓ Đã copy'); } catch (_) {}
+    return true;
   });
-
-  let notePreviewOn = false;
-  function setNotePreview(on) {
-    notePreviewOn = on;
-    const pv = $('docs-note-preview');
-    if (on) {
-      pv.innerHTML = blocksToHtml(pendingBlocks) || '<span class="hint-text">(trống)</span>';
-      pv.querySelectorAll('img').forEach((im) => im.addEventListener('click', () => openLightbox(im.src)));
-      pv.classList.remove('hidden');
-      $('docs-note-blocks').classList.add('hidden');
-      $('docs-note-addrow').classList.add('hidden');
-      $('docs-note-preview-btn').classList.add('docs-dir-on');
-    } else {
-      pv.classList.add('hidden');
-      $('docs-note-blocks').classList.remove('hidden');
-      $('docs-note-addrow').classList.remove('hidden');
-      $('docs-note-preview-btn').classList.remove('docs-dir-on');
-    }
-  }
-  $('docs-note-preview-btn').addEventListener('click', () => setNotePreview(!notePreviewOn));
-
-  // Giữ & kéo thanh tiêu đề để di chuyển khung note
-  function makeDraggable(pop, handle) {
-    handle.addEventListener('mousedown', (e) => {
-      if (e.button !== 0) return;
-      e.preventDefault();
-      const r = pop.getBoundingClientRect();
-      const offX = e.clientX - r.left;
-      const offY = e.clientY - r.top;
-      handle.classList.add('grabbing');
-      const onMove = (ev) => {
-        const x = Math.max(6, Math.min(ev.clientX - offX, window.innerWidth  - pop.offsetWidth  - 6));
-        const y = Math.max(6, Math.min(ev.clientY - offY, window.innerHeight - pop.offsetHeight - 6));
-        pop.style.left = x + 'px';
-        pop.style.top  = y + 'px';
-      };
-      const onUp = () => {
-        document.removeEventListener('mousemove', onMove);
-        document.removeEventListener('mouseup', onUp);
-        handle.classList.remove('grabbing');
-      };
-      document.addEventListener('mousemove', onMove);
-      document.addEventListener('mouseup', onUp);
-    });
-  }
-  makeDraggable(noteEditor, $('docs-note-editor-head'));
-  makeDraggable(noteView,   $('docs-note-view-head'));
-
-  function openNoteEditor(anchorRect) {
-    if (!pendingBlocks.length) pendingBlocks = [{ type: 'text', value: '' }];
-    setNotePreview(false);
-    renderBlocks();
-    selTools.classList.add('hidden');
-    noteView.classList.add('hidden');
-    positionPop(noteEditor, anchorRect, true);
-    noteEditor.classList.remove('hidden');
-    $('docs-note-blocks').querySelector('textarea')?.focus();
-    // đặt lại vị trí sau khi textarea auto-grow xong (tránh tràn màn hình)
-    requestAnimationFrame(() => positionPop(noteEditor, anchorRect, true));
-  }
-  function closeNoteEditor() {
-    pendingNote = null; pendingBlocks = [];
-    setNotePreview(false);
-    noteEditor.classList.add('hidden');
-  }
-
-  // Bôi đen → "Chọn ghi chú": sang tab Android document, chọn note để gắn đoạn này vào
-  $('docs-sel-note').addEventListener('click', () => {
-    const info = selectionInfo();
-    if (!info || !info.wrap) return;
-    const wr = info.wrap.getBoundingClientRect();
-    adocPendingAttach = {
-      cvKey: docKey,
-      page:  +info.wrap.dataset.page,
-      xr:    Math.min(0.97, Math.max(0.02, (info.rect.right - wr.left) / wr.width)),
-      yr:    Math.min(0.97, Math.max(0,    (info.rect.top   - wr.top)  / wr.height)),
-      quote: info.text.slice(0, 300),
-    };
-    hidePops();
-    window.getSelection()?.removeAllRanges();
-    showTab('androiddocs');
-  });
-
-  $('docs-note-save').addEventListener('click', async () => {
-    if (!pendingNote) return;
-    const blocks = pendingBlocks
-      .filter((b) => b.type === 'image' || (b.value && b.value.trim()))
-      .map((b) => (b.type === 'image' ? { type: 'image', src: b.src } : { type: 'text', value: trimNL(b.value) }));
-    if (!blocks.length) return;
-    const text = blocksToText(blocks);
-    const images = blocksToImages(blocks);
-
-    if (pendingNote.id) {
-      const ex = docNotes.find((x) => x.id === pendingNote.id);
-      if (ex) { ex.blocks = blocks; ex.text = text; ex.images = images; ex.ts = Date.now(); }
-    } else {
-      docNotes.push({
-        id: Date.now().toString(36),
-        page: pendingNote.page, xr: pendingNote.xr, yr: pendingNote.yr, quote: pendingNote.quote,
-        blocks, text, images, ts: Date.now(),
-      });
-    }
-    pendingNote = null; pendingBlocks = [];
-    noteEditor.classList.add('hidden');
-    window.getSelection()?.removeAllRanges();
-    await persistNotes();
-    drawMarkers();
-  });
-  $('docs-note-cancel').addEventListener('click', closeNoteEditor);
-  $('docs-note-add-text').addEventListener('click', addTextBlock);
-
-  // Chèn ảnh: chọn file / kéo-thả / dán → thành block ảnh ở cuối
-  $('docs-note-img-input').addEventListener('change', (e) => {
-    addImageBlocks([...e.target.files]);
-    e.target.value = '';
-  });
-  noteEditor.addEventListener('dragover', (e) => { e.preventDefault(); e.stopPropagation(); });
-  noteEditor.addEventListener('drop', (e) => {
-    e.preventDefault(); e.stopPropagation();
-    addImageBlocks([...e.dataTransfer.files]);
-  });
-
-  function openNoteView(n, markerEl) {
-    viewingNote = n;
-    const q = $('docs-note-view-quote');
-    q.textContent = n.quote ? `“${n.quote}”` : '';
-    q.classList.toggle('hidden', !n.quote);
-    const blocks = notesToBlocks(n);
-    const tx = $('docs-note-view-text');
-    tx.className = 'adoc-content';
-    tx.innerHTML = blocksToHtml(blocks);
-    tx.classList.toggle('hidden', !blocks.length);
-    tx.querySelectorAll('img').forEach((im) => im.addEventListener('click', () => openLightbox(im.src)));
-    decorateMenus(tx);
-
-    $('docs-note-view-imgs').innerHTML = '';
-
-    selTools.classList.add('hidden');
-    noteEditor.classList.add('hidden');
-    positionPop(noteView, markerEl.getBoundingClientRect(), true);
-    noteView.classList.remove('hidden');
-  }
-  $('docs-note-close').addEventListener('click', () => { noteView.classList.add('hidden'); viewingNote = null; });
-  $('docs-note-edit').addEventListener('click', () => {
-    if (!viewingNote) return;
-    const n = viewingNote;
-    const r = noteView.getBoundingClientRect();
-    pendingNote   = { id: n.id, page: n.page, xr: n.xr, yr: n.yr, quote: n.quote };
-    pendingBlocks = notesToBlocks(n).map((b) => ({ ...b }));
-    viewingNote = null;
-    openNoteEditor(r);
-  });
-  $('docs-note-copy').addEventListener('click', async () => {
-    if (!viewingNote) return;
-    try { await navigator.clipboard.writeText(viewingNote.text); flash($('docs-note-copy'), '✓'); } catch (_) {}
-  });
-  $('docs-note-del').addEventListener('click', async () => {
-    if (!viewingNote) return;
-    docsDeletedIds.add(String(viewingNote.id));
-    addTombstone(viewingNote.id);
-    docNotes = docNotes.filter((x) => x.id !== viewingNote.id);
-    viewingNote = null;
-    noteView.classList.add('hidden');
-    await persistNotes();
-    drawMarkers();
-  });
-
-  // Click ra ngoài → đóng popover
-  document.addEventListener('mousedown', (e) => {
-    if (e.target.closest('.pdf-note-marker') || e.target.closest('#docs-img-lightbox')) return;
-    for (const el of [selTools, noteEditor, noteView]) {
-      if (!el.classList.contains('hidden') && !el.contains(e.target)) el.classList.add('hidden');
-    }
-  });
-
-  dropzone.addEventListener('click', () => pickDocFile());
-  dropzone.addEventListener('dragover', (e) => { e.preventDefault(); dropzone.classList.add('dragover'); });
-  dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragover'));
-  dropzone.addEventListener('drop', async (e) => {
-    e.preventDefault();
-    dropzone.classList.remove('dragover');
-    // Lấy handle từ thao tác kéo-thả (Chrome) → nhớ được để lần sau tự mở lại
-    const item = e.dataTransfer.items?.[0];
-    if (item?.getAsFileSystemHandle) {
-      try {
-        const h = await item.getAsFileSystemHandle();
-        if (h && h.kind === 'file') { await loadFile(await h.getFile(), h); return; }
-      } catch (_) {}
-    }
-    if (e.dataTransfer.files[0]) loadFile(e.dataTransfer.files[0]);
-  });
-  fileInput.addEventListener('change', (e) => {
-    if (e.target.files[0]) loadFile(e.target.files[0]);
-    e.target.value = '';
-  });
-  $('docs-open-new').addEventListener('click', showDropzone);
-  $('docs-zoom-in').addEventListener('click',  () => setZoom(zoom + 0.15));
-  $('docs-zoom-out').addEventListener('click', () => setZoom(zoom - 0.15));
-  $('docs-dir-btn').addEventListener('click', pickOrGrantDir);
-  initDirHandle();
-
-  // Panel đổi kích thước → render lại PDF cho vừa khung.
-  // Chỉ phản ứng khi BỀ RỘNG thật sự đổi (>8px) để không tạo vòng lặp scrollbar.
-  let resizeT = null;
-  new ResizeObserver(() => {
-    if (currentKind !== 'pdf' || !pdfDoc || pdfRendering) return;
-    // Tab Docs đang bị ẩn (display:none) → clientWidth = 0. Bỏ qua để không
-    // render lại PDF mỗi lần rời tab rồi quay lại.
-    if (!content.clientWidth || content.offsetParent === null) return;
-    if (Math.abs(content.clientWidth - lastRenderW) < 8) return;
-    clearTimeout(resizeT);
-    resizeT = setTimeout(() => renderPdf().catch(() => {}), 250);
-  }).observe(content);
-
-  document.addEventListener('paste', (e) => {
-    if (activeTabId !== 'docs') return;
-    const files = [...(e.clipboardData?.files || [])];
-    // Đang soạn note → dán ảnh vào note
-    if (!noteEditor.classList.contains('hidden')) {
-      const imgs = files.filter((f) => f.type.startsWith('image/'));
-      if (imgs.length) { e.preventDefault(); addImageBlocks(imgs); }
-      return;
-    }
-    if (files[0]) loadFile(files[0]);
-  });
-})();
+}
 
 // ============================================================
-// ANDROID DOCS TAB — xem lại tất cả ghi chú đã tạo trong Docs
+// ANDROID DOCS TAB
 // ============================================================
 async function renderAndroidDocs() {
   const listEl  = $('adoc-list');
   const emptyEl = $('adoc-empty');
   if (!listEl) return;
 
-  // Mở từ tab CV → bỏ bộ lọc tìm kiếm để chắc chắn thấy ghi chú đích
-  if ((adocPendingOpen || adocPendingNew) && $('adoc-search').value) $('adoc-search').value = '';
-
-  // Chế độ "gắn đoạn từ CV vào 1 ghi chú"
-  const attaching = !!adocPendingAttach;
-  renderAttachBar(attaching ? adocPendingAttach : null);
-  listEl.classList.toggle('adoc-attach-mode', attaching);
-
-  const noPending = !adocPendingOpen && !adocPendingNew && !adocPendingAttach;
-
-  // Đang soạn 1 ghi chú → KHÔNG dựng lại (giữ nguyên trình soạn khi rời/quay lại tab)
+  if (adocPendingOpen || adocPendingNew) $('adoc-search').value = '';
+  if (!adocPendingOpen && !adocPendingNew && listEl.querySelector('.adoc-rte')) return;
+  const { docsNotes = {} } = await chrome.storage.local.get('docsNotes');
+  const noPending = !adocPendingOpen && !adocPendingNew;
   if (noPending && listEl.querySelector('.adoc-rte')) return;
-
-  let { docsNotes = {} } = await chrome.storage.local.get('docsNotes');
-
-  // List rỗng → thử khôi phục ngầm từ thư mục (nếu đã chọn thư mục trước đó)
-  if (!adocCount(docsNotes) && typeof docsAutoRestore === 'function') {
-    try { await docsAutoRestore(); } catch (_) {}
-    ({ docsNotes = {} } = await chrome.storage.local.get('docsNotes'));
-  }
 
   // Nếu dữ liệu + bộ lọc không đổi so với lần render trước → giữ nguyên DOM
   // (các mục đang mở, vị trí cuộn) khi rời rồi quay lại tab.
@@ -2467,7 +1665,7 @@ async function renderAndroidDocs() {
   $('adoc-count').textContent = `${filtered.length} ghi chú`;
   emptyEl.classList.toggle('hidden', rows.length > 0);
   listEl.innerHTML = '';
-  if (rows.length && !filtered.length) {
+  if (noPending && rows.length && !filtered.length) {
     listEl.innerHTML = '<div class="hint-text" style="padding:10px">Không khớp từ khoá</div>';
     return;
   }
@@ -2501,14 +1699,13 @@ async function renderAndroidDocs() {
     body.className = 'adoc-body hidden';
 
     title.addEventListener('click', () => {
-      if (adocPendingAttach) { doAttach(adocPendingAttach, r.docKey, r.id); return; }
       const nowHidden = body.classList.toggle('hidden');
       title.classList.toggle('open', !nowHidden);
       if (!nowHidden && !body.dataset.built) buildAdocBody(body, r);
     });
 
-    // Kéo-thả sắp xếp (chỉ trong cùng 1 tài liệu, không dùng khi đang ở chế độ gắn)
-    grip.addEventListener('mousedown', () => { if (!attaching) item.draggable = true; });
+    // Kéo-thả sắp xếp trong cùng một nhóm ghi chú
+    grip.addEventListener('mousedown', () => { item.draggable = true; });
     item.addEventListener('mouseup', () => { item.draggable = false; });
     item.addEventListener('dragstart', (e) => {
       adocDrag = { key: r.docKey, id: String(r.id) };
@@ -2553,10 +1750,9 @@ async function renderAndroidDocs() {
 
   if (scroller && savedScroll) scroller.scrollTop = savedScroll;
 
-  // Soạn ghi chú MỚI (từ bôi đen ở CV, hoặc nút "+ Ghi chú") → mở trình soạn ngay
+  // Mở trình soạn ghi chú mới
   if (adocPendingNew) {
-    const p = adocPendingNew;
-    adocPendingNew = null;
+    adocPendingNew = false;
     emptyEl.classList.add('hidden');
     const item = document.createElement('div');
     item.className = 'adoc-item';
@@ -2565,8 +1761,8 @@ async function renderAndroidDocs() {
     item.appendChild(body);
     listEl.prepend(item);
     const r = {
-      id: Date.now().toString(36), docKey: p.docKey, docName: p.docKey.split('::')[0],
-      page: p.page ?? 1, xr: p.xr ?? 0.9, yr: p.yr ?? 0.05, quote: p.quote || '',
+      id: Date.now().toString(36), docKey: 'Ghi chú chung::0', docName: 'Ghi chú chung',
+      page: 1, xr: 0.9, yr: 0.05, quote: '',
       blocks: [], text: '', images: [], ts: Date.now(),
     };
     renderAdocEdit(body, r, true);
@@ -2574,79 +1770,35 @@ async function renderAndroidDocs() {
     return;
   }
 
-  // Được mở từ tab CV (bấm đoạn có ghi chú) → bung đúng ghi chú + cuộn tới
+  // Mở lại ghi chú vừa lưu và cuộn tới vị trí của nó
   if (adocPendingOpen) {
-    const { docKey: k, id, fromCV } = adocPendingOpen;
+    const { docKey: k, id } = adocPendingOpen;
     adocPendingOpen = null;
     const target = [...listEl.querySelectorAll('.adoc-item')]
       .find((it) => it.dataset.key === k && it.dataset.id === String(id));
     if (target) {
       const title = target.querySelector('.adoc-title');
       if (title && !title.classList.contains('open')) title.click();
-      // Mở TỪ TAB CV → chỉ bung ghi chú, các menu bên trong để ở trạng thái ĐÓNG.
-      // (Mở lại sau khi Lưu thì giữ nguyên trạng thái vừa soạn, không ép đóng.)
-      if (fromCV) target.querySelectorAll('.rte-menu-h').forEach((h) => { h.dataset.open = '0'; });
       target.scrollIntoView({ block: 'center', behavior: 'smooth' });
     }
   }
 }
 
-// Thanh nhắc khi đang ở chế độ gắn đoạn từ CV
-function renderAttachBar(ctx) {
-  const bar = $('adoc-attach-bar');
-  if (!bar) return;
-  if (!ctx) { bar.classList.add('hidden'); bar.innerHTML = ''; return; }
-  const q = ctx.quote || '';
-  bar.classList.remove('hidden');
-  bar.innerHTML =
-    `<span class="adoc-attach-txt">📎 Chọn ghi chú để gắn: “${escapeMd(q.slice(0, 70))}${q.length > 70 ? '…' : ''}”</span>` +
-    `<button class="btn btn-sm adoc-attach-cancel">Huỷ</button>`;
-  bar.querySelector('.adoc-attach-cancel').addEventListener('click', () => {
-    adocPendingAttach = null;
-    renderAndroidDocs();
-  });
-}
-
-// Gắn đoạn CV (ctx) vào ghi chú target → dời note sang docKey của CV + đặt lại vị trí/trích dẫn
-async function doAttach(ctx, targetKey, targetId) {
-  const { docsNotes = {} } = await chrome.storage.local.get('docsNotes');
-  const fromArr = docsNotes[targetKey];
-  if (!Array.isArray(fromArr)) return;
-  const idx = fromArr.findIndex((x) => String(x.id) === String(targetId));
-  if (idx < 0) return;
-  const [n] = fromArr.splice(idx, 1);
-  if (!fromArr.length) delete docsNotes[targetKey];
-
-  n.page = ctx.page; n.xr = ctx.xr; n.yr = ctx.yr;
-  n.quote = ctx.quote || n.quote || '';
-  n.ts = Date.now();
-
-  const dest = docsNotes[ctx.cvKey] = Array.isArray(docsNotes[ctx.cvKey]) ? docsNotes[ctx.cvKey] : [];
-  dest.unshift(n);
-  reindexOrd(dest); reindexOrd(fromArr);
-  await chrome.storage.local.set({ docsNotes });
-
-  adocPendingAttach = null;
-  if (typeof onDocsNotesChanged === 'function') await onDocsNotesChanged();
-  showTab('docs');   // về CV để thấy highlight vừa gắn
-}
-
 // Kéo-thả: chuyển note `dragId` tới ngay trước/sau `overId` trong cùng docKey
 async function reorderAdocNote(docKey, dragId, overId, above) {
-  const { docsNotes = {} } = await chrome.storage.local.get('docsNotes');
-  const arr = docsNotes[docKey];
-  if (!Array.isArray(arr)) return;
-  const from = arr.findIndex((x) => String(x.id) === String(dragId));
-  if (from < 0) return;
-  const [n] = arr.splice(from, 1);
-  let to = arr.findIndex((x) => String(x.id) === String(overId));
-  if (to < 0) { arr.splice(from, 0, n); return; }
-  if (!above) to += 1;
-  arr.splice(to, 0, n);
-  reindexOrd(arr);
-  await chrome.storage.local.set({ docsNotes });
-  if (typeof onDocsNotesChanged === 'function') await onDocsNotesChanged();
-  renderAndroidDocs();
+  await updateAndroidNotes((docsNotes) => {
+    const arr = docsNotes[docKey];
+    if (!Array.isArray(arr)) return false;
+    const from = arr.findIndex((x) => x.id === dragId);
+    const target = arr.findIndex((x) => x.id === overId);
+    if (from < 0 || target < 0) return false;
+    const [note] = arr.splice(from, 1);
+    const to = target - (from < target ? 1 : 0) + (above ? 0 : 1);
+    arr.splice(to, 0, note);
+    reindexOrd(arr);
+    return true;
+  });
+  await renderAndroidDocs();
 }
 
 function buildAdocBody(body, r) {
@@ -3751,42 +2903,24 @@ function renderAdocEdit(body, r, isNew = false, menuOpen = null) {
   });
 }
 
-// Ghi note vào storage — tạo mới nếu chưa có (meta = { page, xr, yr, quote })
+// Giữ lại nhóm và trích dẫn của ghi chú cũ khi chỉnh sửa.
 async function saveAndroidNote(docKey, id, blocks, meta) {
-  const { docsNotes = {} } = await chrome.storage.local.get('docsNotes');
-  const arr = docsNotes[docKey] = Array.isArray(docsNotes[docKey]) ? docsNotes[docKey] : [];
-  let n = arr.find((x) => String(x.id) === String(id));
-  if (!n) {
-    n = {
-      id: String(id),
-      page:  meta?.page ?? 1,
-      xr:    typeof meta?.xr === 'number' ? meta.xr : 0.9,
-      yr:    typeof meta?.yr === 'number' ? meta.yr : 0.05,
-      quote: meta?.quote || '',
-    };
-    arr.unshift(n);
-    reindexOrd(arr);
-  } else if (meta && 'quote' in meta) {
-    n.quote = meta.quote || '';
-  }
-  if (meta && 'title' in meta) n.title = meta.title || '';
-  n.blocks = blocks;
-  n.text = blocksToText(blocks);
-  n.images = blocksToImages(blocks);
-  n.ts = Date.now();
-  await chrome.storage.local.set({ docsNotes });
-  if (typeof onDocsNotesChanged === 'function') await onDocsNotesChanged();
-}
-
-// Đổi nhanh tiêu đề (không đụng nội dung)
-async function renameAndroidNote(docKey, id, title) {
-  const { docsNotes = {} } = await chrome.storage.local.get('docsNotes');
-  const n = (docsNotes[docKey] || []).find((x) => String(x.id) === String(id));
-  if (!n) return;
-  n.title = title || '';
-  n.ts = Date.now();
-  await chrome.storage.local.set({ docsNotes });
-  if (typeof onDocsNotesChanged === 'function') await onDocsNotesChanged();
+  await updateAndroidNotes((docsNotes) => {
+    const arr = docsNotes[docKey] ??= [];
+    let note = arr.find((x) => x.id === String(id));
+    if (!note) {
+      note = { id: String(id), page: meta.page ?? 1, xr: meta.xr ?? 0.9, yr: meta.yr ?? 0.05 };
+      arr.unshift(note);
+      reindexOrd(arr);
+    }
+    note.quote = meta.quote || '';
+    note.title = meta.title || '';
+    note.blocks = blocks;
+    note.text = blocksToText(blocks);
+    note.images = blocksToImages(blocks);
+    note.ts = Date.now();
+    return true;
+  });
 }
 
 // Mở / thu gọn tất cả ghi chú
@@ -3803,129 +2937,56 @@ $('adoc-toggle-all')?.addEventListener('click', (e) => {
   e.currentTarget.title = anyClosed ? 'Thu gọn tất cả' : 'Mở tất cả';
 });
 
-// Dấu "đã xoá" bền: để ghi chú nằm sẵn trong gói extension (android_docs/android_docs.json trong git)
-// không bị nạp lại sau khi người dùng đã xoá nó ở máy này.
-async function addTombstone(id) {
-  try {
-    const { docsTombstones = {} } = await chrome.storage.local.get('docsTombstones');
-    docsTombstones[String(id)] = Date.now();
-    await chrome.storage.local.set({ docsTombstones });
-  } catch (_) {}
-}
-
-// Nạp ghi chú từ file android_docs/android_docs.json NẰM TRONG GÓI extension (khi checkout / git pull
-// rồi reload extension ở Chrome khác). Gộp theo id: bản mới hơn (ts) thắng; note chỉ có ở storage được giữ;
-// note đã bị xoá ở máy này (tombstone) không nạp lại. Trả về số ghi chú mới/được cập nhật.
-async function mergeBundledNotes() {
-  let bundled;
-  try {
-    const res = await fetch(chrome.runtime.getURL('android_docs/android_docs.json'), { cache: 'no-store' });
-    if (!res.ok) return 0;
-    bundled = await res.json();
-  } catch (_) { return 0; }
-  if (!bundled || typeof bundled !== 'object') return 0;
-
-  const { docsNotes = {}, docsTombstones = {} } = await chrome.storage.local.get(['docsNotes', 'docsTombstones']);
-  let changed = 0;
-  for (const [k, arr] of Object.entries(bundled)) {
-    if (!Array.isArray(arr)) continue;
-    const dst = docsNotes[k] = Array.isArray(docsNotes[k]) ? docsNotes[k] : [];
-    for (const b of arr) {
-      if (!b || b.id == null) continue;
-      const id = String(b.id);
-      if (docsDeletedIds.has(id)) continue;
-      if ((docsTombstones[id] || 0) >= (b.ts || 0)) continue;
-      const j = dst.findIndex((x) => String(x.id) === id);
-      if (j < 0) { dst.push({ ...b, id }); changed++; }
-      else if ((b.ts || 0) > (dst[j].ts || 0)) { dst[j] = { ...b, id }; changed++; }
-    }
-    if (!dst.length) delete docsNotes[k];
-    else if (dst.some((n) => typeof n.ord === 'number')) dst.sort((a, b) => (a.ord ?? 9e15) - (b.ord ?? 9e15) || (a.ts || 0) - (b.ts || 0));
-  }
-  if (changed) {
-    await chrome.storage.local.set({ docsNotes });
-    if (typeof onDocsNotesChanged === 'function') await onDocsNotesChanged();
-  }
-  return changed;
-}
-
 async function deleteAndroidNote(docKey, id) {
-  const { docsNotes = {} } = await chrome.storage.local.get('docsNotes');
-  if (Array.isArray(docsNotes[docKey])) {
-    docsNotes[docKey] = docsNotes[docKey].filter((n) => n.id !== id);
-    docsDeletedIds.add(String(id));
-    await addTombstone(id);
-    if (!docsNotes[docKey].length) delete docsNotes[docKey];
-    else reindexOrd(docsNotes[docKey]);
-    await chrome.storage.local.set({ docsNotes });
-  }
-  if (typeof onDocsNotesChanged === 'function') await onDocsNotesChanged();
+  await updateAndroidNotes((docsNotes, tombstones) => {
+    const entries = docsNotes[docKey];
+    const note = entries?.find((n) => n.id === String(id));
+    if (!note) return false;
+    tombstones[note.id] = Math.max(Date.now(), note.ts || 0);
+    const kept = entries.filter((n) => n !== note);
+    if (kept.length) {
+      docsNotes[docKey] = kept;
+      reindexOrd(kept);
+    } else {
+      delete docsNotes[docKey];
+    }
+    return true;
+  });
 }
 
-async function adocRunRestore(btn) {
-  const label = btn.textContent;
-  if (typeof docsRequestRestore !== 'function') {
-    btn.textContent = '⚠ mở tab Docs trước';
-    setTimeout(() => (btn.textContent = label), 2200);
-    return;
-  }
-  btn.disabled = true;
-  let n = 0;
-  try { n = await docsRequestRestore(); } catch (_) {}
-  btn.disabled = false;
-  btn.textContent = n > 0 ? `✓ ${n} ghi chú` : '— không tìm thấy dữ liệu';
-  setTimeout(() => (btn.textContent = label), 2500);
-  renderAndroidDocs();
-}
-// Thanh cảnh báo: chưa chọn / chưa cấp quyền thư mục → ghi chú KHÔNG đồng bộ sang Chrome khác
-function renderAdocGrantBar() {
-  const bar = $('adoc-grant-bar');
-  if (!bar) return;
-  const st = typeof docsDirState === 'function' ? docsDirState() : 'pending';
-  const show = st === 'none' || st === 'grant';
-  bar.classList.toggle('hidden', !show);
-  if (show) {
-    bar.querySelector('.adoc-attach-txt').textContent = st === 'grant'
-      ? '⚠ Cần cấp lại quyền thư mục android_docs — chưa đọc / ghi được ghi chú từ Chrome khác.'
-      : '⚠ Chưa chọn thư mục android_docs — ghi chú chưa đồng bộ giữa các Chrome.';
+async function chooseAndroidDocsFolder() {
+  try {
+    const folder = await window.showDirectoryPicker({ id: 'android-docs', mode: 'readwrite' });
+    await navigator.locks.request('android-docs-notes', () =>
+      androidDocsFolderEntry('readwrite', (store) => store.put(folder, 'androidDocsDir')));
+    await refreshAndroidDocs({ seedFolder: true });
+  } catch (error) {
+    if (error.name !== 'AbortError') setAndroidDocsFolderNotice('Không mở được thư mục ghi chú.');
   }
 }
-async function adocGrantAndSync() {
-  const btn = $('adoc-grant-btn');
-  if (btn) btn.disabled = true;
-  try { if (typeof docsRequestRestore === 'function') await docsRequestRestore(); } catch (_) {}
-  if (btn) btn.disabled = false;
-  const el = $('adoc-list'); if (el) delete el.dataset.sig;
-  renderAdocGrantBar();
-  renderAndroidDocs();
-}
-$('adoc-grant-btn')?.addEventListener('click', adocGrantAndSync);
 
-$('adoc-refresh')?.addEventListener('click', async () => {
-  // Mất quyền thư mục → cần user-gesture để xin lại, nếu không ↻ không đọc được gì từ thư mục
-  if (typeof docsDirState === 'function' && docsDirState() === 'grant') { await adocGrantAndSync(); return; }
-  try { await mergeBundledNotes(); } catch (_) {}
-  if (typeof docsResyncFromFolder === 'function') {
-    try { await docsResyncFromFolder(); } catch (_) {}
+$('adoc-folder').addEventListener('click', chooseAndroidDocsFolder);
+$('adoc-empty-restore').addEventListener('click', chooseAndroidDocsFolder);
+$('adoc-grant-btn').addEventListener('click', async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    const folder = await getAndroidDocsFolder();
+    if (folder && (await folder.requestPermission({ mode: button.dataset.mode })) === 'granted') {
+      await refreshAndroidDocs();
+    }
+  } catch (_) {
+    setAndroidDocsFolderNotice('Không cấp được quyền. Bạn có thể chọn lại thư mục.');
+  } finally {
+    button.disabled = false;
   }
-  const el = $('adoc-list'); if (el) delete el.dataset.sig;   // ép dựng lại
+});
+$('adoc-refresh').addEventListener('click', () => refreshAndroidDocs());
+$('adoc-search').addEventListener('input', () => renderAndroidDocs());
+$('adoc-add').addEventListener('click', () => {
+  adocPendingNew = true;
   renderAndroidDocs();
 });
-$('adoc-search')?.addEventListener('input', () => renderAndroidDocs());
-$('adoc-add')?.addEventListener('click', () => {
-  if (adocPendingAttach) {
-    // Đang chọn note để gắn đoạn CV → tạo note MỚI đã gắn sẵn đoạn đó
-    const a = adocPendingAttach;
-    adocPendingAttach = null;
-    adocPendingNew = { docKey: a.cvKey, page: a.page, xr: a.xr, yr: a.yr, quote: a.quote };
-  } else {
-    const key = (typeof docsGetKey === 'function' && docsGetKey()) || 'Ghi chú chung::0';
-    adocPendingNew = { docKey: key, page: 1, xr: 0.9, yr: 0.05, quote: '' };
-  }
-  renderAndroidDocs();
-});
-$('adoc-restore')?.addEventListener('click', (e) => adocRunRestore(e.currentTarget));
-$('adoc-empty-restore')?.addEventListener('click', (e) => adocRunRestore(e.currentTarget));
 
 // Link trong ghi chú → mở bằng tab Chrome mới (không điều hướng side panel).
 // - Lúc xem: bấm thẳng vào link.
@@ -3978,23 +3039,13 @@ document.addEventListener('click', (e) => {
   head.dataset.open = head.dataset.open === '0' ? '1' : '0';
 });
 
-
-// Quay lại panel (đổi cửa sổ / tab trình duyệt) → đọc lại thư mục để lấy thay đổi từ Chrome / profile khác
-let focusSyncT = null;
-function syncOnReturn() {
-  if (document.visibilityState === 'hidden') return;
-  if (activeTabId !== 'docs' && activeTabId !== 'androiddocs') return;
-  if (typeof docsResyncFromFolder !== 'function') return;
-  clearTimeout(focusSyncT);
-  focusSyncT = setTimeout(async () => {
-    // đang soạn ghi chú dở thì không dựng lại danh sách
-    if (document.querySelector('#adoc-list .adoc-rte')) return;
-    try { await docsResyncFromFolder(); } catch (_) {}
-    if (activeTabId === 'androiddocs') renderAndroidDocs();
+let adocFocusTimer;
+function refreshAndroidDocsOnReturn() {
+  if (activeTabId !== 'androiddocs' || document.visibilityState === 'hidden') return;
+  clearTimeout(adocFocusTimer);
+  adocFocusTimer = setTimeout(() => {
+    if (activeTabId === 'androiddocs' && !$('adoc-list').querySelector('.adoc-rte')) refreshAndroidDocs();
   }, 300);
 }
-window.addEventListener('focus', syncOnReturn);
-document.addEventListener('visibilitychange', syncOnReturn);
-
-// Khởi động: nạp ghi chú có sẵn trong gói extension (git pull + reload extension ở Chrome khác)
-mergeBundledNotes().then(() => { if (activeTabId === 'androiddocs') renderAndroidDocs(); }).catch(() => {});
+window.addEventListener('focus', refreshAndroidDocsOnReturn);
+document.addEventListener('visibilitychange', refreshAndroidDocsOnReturn);

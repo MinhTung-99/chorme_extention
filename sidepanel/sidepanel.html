@@ -15,35 +15,42 @@
 
     <!-- ===== JSON TAB ===== -->
     <div id="tab-json" class="tab-content hidden">
-      <div id="json-editor" class="json-editor">
-        <pre id="json-find-marks" class="json-find-marks" aria-hidden="true"></pre>
-        <pre id="json-err-marks" class="json-err-marks" aria-hidden="true"></pre>
-        <pre id="json-highlight" class="json-highlight" aria-hidden="true"></pre>
-        <textarea id="json-input" class="json-textarea" placeholder='Paste JSON vào đây…' spellcheck="false" wrap="off"></textarea>
-        <div id="json-find" class="json-find hidden">
-          <div class="json-find-row">
-            <input id="json-find-input" type="text" placeholder="Tìm trong editor…" spellcheck="false" />
-            <span id="json-find-count" class="json-find-count">0/0</span>
-            <button id="json-find-prev"  class="json-find-btn" title="Trước (Shift+Enter)">↑</button>
-            <button id="json-find-next"  class="json-find-btn" title="Tiếp (Enter)">↓</button>
-            <button id="json-find-close" class="json-find-btn" title="Đóng (Esc)">✕</button>
-          </div>
-          <div class="json-find-row">
-            <input id="json-replace-input" type="text" placeholder="Thay bằng…" spellcheck="false" />
-            <button id="json-replace-one" class="json-find-btn json-find-txt" title="Thay kết quả hiện tại (Enter)">Thay</button>
-            <button id="json-replace-all" class="json-find-btn json-find-txt json-find-primary" title="Thay tất cả (Cmd/Ctrl+Enter)">Tất cả</button>
-          </div>
-        </div>
+      <div class="json-tab-bar">
+        <nav id="json-tabs" class="json-tabs" aria-label="Tab JSON"></nav>
+        <button id="json-tab-add" class="btn btn-sm" type="button" aria-label="Thêm tab JSON" title="Thêm tab JSON">+</button>
       </div>
-      <div id="json-status" class="status-bar"></div>
-      <div class="btn-row">
-        <button id="btn-json-format" class="btn btn-primary">Format</button>
-        <button id="btn-json-shrink" class="btn">Shrink</button>
-        <button id="btn-json-copy" class="btn">Copy</button>
-        <button id="btn-json-download" class="btn">Download</button>
-        <button id="btn-json-clear" class="btn btn-secondary">Xoá</button>
-      </div>
-
+      <template id="json-tab-template">
+        <section class="json-tab-panel">
+          <div class="json-editor">
+            <pre data-json="find-marks" class="json-find-marks" aria-hidden="true"></pre>
+            <pre data-json="err-marks" class="json-err-marks" aria-hidden="true"></pre>
+            <pre data-json="highlight" class="json-highlight" aria-hidden="true"></pre>
+            <textarea data-json="input" class="json-textarea" aria-label="Nội dung JSON" placeholder="Paste JSON vào đây…" spellcheck="false" wrap="off"></textarea>
+            <div data-json="find" class="json-find hidden">
+              <div class="json-find-row">
+                <input data-json="find-input" type="text" placeholder="Tìm trong editor…" spellcheck="false" />
+                <span data-json="find-count" class="json-find-count">0/0</span>
+                <button data-json="find-prev" class="json-find-btn" title="Trước (Shift+Enter)">↑</button>
+                <button data-json="find-next" class="json-find-btn" title="Tiếp (Enter)">↓</button>
+                <button data-json="find-close" class="json-find-btn" title="Đóng (Esc)">✕</button>
+              </div>
+              <div class="json-find-row">
+                <input data-json="replace-input" type="text" placeholder="Thay bằng…" spellcheck="false" />
+                <button data-json="replace-one" class="json-find-btn json-find-txt" title="Thay kết quả hiện tại (Enter)">Thay</button>
+                <button data-json="replace-all" class="json-find-btn json-find-txt json-find-primary" title="Thay tất cả (Cmd/Ctrl+Enter)">Tất cả</button>
+              </div>
+            </div>
+          </div>
+          <div data-json="status" class="status-bar"></div>
+          <div class="btn-row">
+            <button data-json="format" class="btn btn-primary">Format</button>
+            <button data-json="shrink" class="btn">Shrink</button>
+            <button data-json="copy" class="btn">Copy</button>
+            <button data-json="download" class="btn">Download</button>
+            <button data-json="clear" class="btn btn-secondary">Xoá</button>
+          </div>
+        </section>
+      </template>
     </div>
 
     <!-- ===== IMAGE CONVERT TAB ===== -->
@@ -71,72 +78,6 @@
 
     </div>
 
-    <!-- ===== DOCS TAB ===== -->
-    <div id="tab-docs" class="tab-content hidden">
-
-      <div id="docs-dropzone" class="docs-dropzone">
-        <div class="docs-drop-icon">📄</div>
-        <div class="docs-drop-text">Kéo thả file vào đây</div>
-        <div class="hint-text">hoặc click để chọn · PDF, DOCX · Ctrl+V để dán</div>
-        <input type="file" id="docs-file-input"
-               accept=".pdf,.doc,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" />
-      </div>
-
-      <div id="docs-viewer" class="docs-viewer hidden">
-        <div class="docs-toolbar">
-          <span id="docs-filename" class="docs-filename"></span>
-          <div class="docs-toolbar-actions">
-            <button id="docs-zoom-out" class="btn btn-sm">−</button>
-            <span id="docs-zoom-val" class="docs-zoom-val">100%</span>
-            <button id="docs-zoom-in" class="btn btn-sm">+</button>
-            <button id="docs-dir-btn" class="btn btn-sm" title="Chọn thư mục lưu android_docs.md">📂 Thư mục</button>
-            <button id="docs-open-new" class="btn btn-sm">📁 File khác</button>
-          </div>
-        </div>
-        <div id="docs-status" class="status-bar"></div>
-        <div id="docs-content" class="docs-content"></div>
-      </div>
-
-      <!-- Thanh công cụ khi bôi đen text -->
-      <div id="docs-seltools" class="docs-pop hidden">
-        <button id="docs-sel-copy" class="btn btn-sm">📋 Copy</button>
-        <button id="docs-sel-note" class="btn btn-sm">💬 Chọn ghi chú</button>
-      </div>
-
-      <!-- Soạn ghi chú — block văn bản / ảnh xen kẽ, đổi vị trí bằng ↑ ↓ -->
-      <div id="docs-note-editor" class="docs-pop docs-note-card hidden">
-        <div class="docs-note-head" id="docs-note-editor-head">✎ Ghi chú<span class="docs-note-head-hint">giữ &amp; kéo</span></div>
-        <div id="docs-note-blocks" class="docs-note-blocks"></div>
-        <div id="docs-note-preview" class="md-body hidden"></div>
-        <div id="docs-note-addrow" class="docs-note-addrow">
-          <button id="docs-note-add-text" class="btn btn-sm">＋ Văn bản</button>
-          <label class="btn btn-sm" for="docs-note-img-input">＋ Ảnh</label>
-          <input type="file" id="docs-note-img-input" accept="image/*" multiple hidden />
-        </div>
-        <div class="docs-note-actions">
-          <button id="docs-note-preview-btn" class="btn btn-sm" title="Xem trước">👁</button>
-          <span class="docs-note-spacer"></span>
-          <button id="docs-note-cancel" class="btn btn-sm">Huỷ</button>
-          <button id="docs-note-save" class="btn btn-sm btn-primary">Lưu</button>
-        </div>
-      </div>
-
-      <!-- Xem ghi chú -->
-      <div id="docs-note-view" class="docs-pop docs-note-card hidden">
-        <div class="docs-note-head" id="docs-note-view-head">📝 Ghi chú<span class="docs-note-head-hint">giữ &amp; kéo</span></div>
-        <div id="docs-note-view-quote" class="docs-note-quote hidden"></div>
-        <div id="docs-note-view-text" class="md-body"></div>
-        <div id="docs-note-view-imgs" class="docs-note-imgs docs-note-imgs-col"></div>
-        <div class="docs-note-actions">
-          <button id="docs-note-copy" class="btn btn-sm">📋 Copy</button>
-          <button id="docs-note-edit" class="btn btn-sm">✏️ Sửa</button>
-          <button id="docs-note-del" class="btn btn-sm btn-danger">Xoá</button>
-          <button id="docs-note-close" class="btn btn-sm">Đóng</button>
-        </div>
-      </div>
-
-    </div>
-
     <!-- ===== ANDROID DOCS TAB ===== -->
     <div id="tab-androiddocs" class="tab-content hidden">
       <div class="adoc-toolbar">
@@ -144,26 +85,24 @@
         <input id="adoc-search" type="text" class="search-input" placeholder="🔍 Tìm trong ghi chú / trích dẫn…" />
         <button id="adoc-toggle-all" class="btn btn-sm" title="Mở tất cả">⊞</button>
         <button id="adoc-add" class="btn btn-sm btn-primary" title="Thêm ghi chú mới">+ Ghi chú</button>
-        <button id="adoc-restore" class="btn btn-sm" title="Khôi phục ghi chú từ thư mục android_docs">⤓</button>
-        <button id="adoc-refresh" class="btn btn-sm" title="Tải lại">↻</button>
+        <button id="adoc-folder" class="btn btn-sm" title="Chọn thư mục ghi chú" aria-label="Chọn thư mục ghi chú">📂</button>
+        <button id="adoc-refresh" class="btn btn-sm" title="Tải lại" aria-label="Tải lại ghi chú">↻</button>
       </div>
-      <div id="adoc-attach-bar" class="adoc-attach-bar hidden"></div>
-      <div id="adoc-grant-bar" class="adoc-attach-bar adoc-grant-bar hidden"><span class="adoc-attach-txt"></span><button id="adoc-grant-btn" class="btn btn-sm btn-primary">📂 Cấp quyền</button></div>
+      <div id="adoc-grant-bar" class="adoc-grant-bar hidden">
+        <span id="adoc-folder-message" role="status"></span>
+        <button id="adoc-grant-btn" class="btn btn-sm btn-primary">Cấp quyền</button>
+      </div>
       <div id="adoc-list" class="adoc-list"></div>
       <div id="adoc-empty" class="empty-state hidden">
         <div class="empty-icon">📓</div>
         <div>Chưa có ghi chú nào hiển thị.</div>
-        <div class="hint-text">Nếu bạn vừa cài lại extension, dữ liệu vẫn nằm trong các file <code>.md</code>.<br />Bấm nút dưới → chọn lại thư mục <b>android_docs</b> để nạp lên.</div>
-        <button id="adoc-empty-restore" class="btn btn-primary" style="margin-top:10px">⤓ Chọn thư mục &amp; khôi phục</button>
+        <button id="adoc-empty-restore" class="btn btn-primary">Chọn thư mục ghi chú</button>
       </div>
     </div>
+  </div>
 
-  <!-- Xem ảnh phóng to (dùng chung) -->
   <div id="docs-img-lightbox" class="hidden"><img src="" alt="" /></div>
 
-  <script src="../lib/pdf.min.js"></script>
-  <script src="../lib/jszip.min.js"></script>
-  <script src="../lib/docx-preview.js"></script>
   <script src="../lib/marked.min.js"></script>
   <script src="sidepanel.js"></script>
 </body>

@@ -7,7 +7,7 @@ chrome.action.onClicked.addListener((tab) => {
   chrome.sidePanel.open({ tabId: tab.id });
 });
 
-// Tải file từ data: URL — dùng cho tab Docs (xuất android_docs.md)
+// Xuất android_docs.md khi không tải được trực tiếp từ side panel.
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === 'DOWNLOAD_DATA_URL') {
     const opts = { url: message.dataUrl, filename: message.filename, saveAs: false };
