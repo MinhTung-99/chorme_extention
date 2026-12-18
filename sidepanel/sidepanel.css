@@ -108,6 +108,80 @@ html.fullpage .json-editor {
 
 .tab-content.hidden { display: none; }
 
+/* ===== EN JSON ===== */
+.en-json-actions {
+  flex-wrap: wrap;
+}
+
+#en-json-file-status {
+  overflow-wrap: anywhere;
+}
+
+.en-json-import,
+.en-json-entry {
+  background: #16161e;
+  border: 1px solid #2d2d3d;
+  border-radius: 8px;
+}
+
+.en-json-import summary,
+.en-json-entry summary {
+  cursor: pointer;
+  padding: 9px 12px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.en-json-import > textarea,
+.en-json-import > .status-bar {
+  margin: 0 12px 10px;
+}
+
+.en-json-editor,
+.en-json-entries,
+.en-json-fields {
+  display: grid;
+  gap: 8px;
+}
+
+.en-json-filters {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  gap: 8px;
+}
+
+.en-json-fields {
+  padding: 0 12px 12px;
+}
+
+.en-json-editor label {
+  display: grid;
+  gap: 4px;
+  color: #a5b4c6;
+  font-size: 12px;
+}
+
+#tab-en_json textarea,
+#tab-en_json select {
+  min-width: 0;
+  padding: 7px 8px;
+  background: #0f0f11;
+  border: 1px solid #3c3c50;
+  border-radius: 6px;
+  color: #e2e8f0;
+  color-scheme: dark;
+  font: inherit;
+}
+
+#tab-en_json textarea {
+  resize: vertical;
+}
+
+#tab-en_json .en-json-import textarea {
+  width: calc(100% - 24px);
+  font: 12px/1.5 ui-monospace, monospace;
+}
+
 /* ===== JSON ===== */
 .json-tab-bar,
 .json-tabs,

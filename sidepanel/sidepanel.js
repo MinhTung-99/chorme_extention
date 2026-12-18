@@ -366,6 +366,7 @@ if (IS_FULLPAGE) document.documentElement.classList.add('fullpage');
 // ============================================================
 const ALL_TABS = [
   { id: 'json',        label: 'JSON',      icon: '{ }', desc: 'Xử lý và thao tác với dữ liệu JSON' },
+  { id: 'en_json',     label: 'en_json',   icon: '', desc: 'Sửa từ vựng trong tệp JSON' },
   { id: 'androiddocs', label: 'Android document', icon: '📓', desc: 'Xem & soạn tất cả ghi chú' },
   { id: 'imgconv',     label: 'Webp',      icon: '🖼',  desc: 'Convert ảnh sang WebP, giảm dung lượng' },
 ];
@@ -1458,17 +1459,21 @@ async function readAndroidDocsFolder(folder) {
   }
 }
 
+async function writeTextFile(file, text) {
+  const stream = await file.createWritable();
+  try {
+    await stream.write(text);
+    await stream.close();
+  } catch (error) {
+    await stream.abort().catch(() => {});
+    throw error;
+  }
+}
+
 async function writeAndroidDocsFolder(folder, snapshot, notes, tombstones) {
   async function write(name, text) {
     const file = await folder.getFileHandle(name, { create: true });
-    const stream = await file.createWritable();
-    try {
-      await stream.write(text);
-      await stream.close();
-    } catch (error) {
-      await stream.abort().catch(() => {});
-      throw error;
-    }
+    await writeTextFile(file, text);
   }
 
   const filenames = new Set(snapshot.files.keys());

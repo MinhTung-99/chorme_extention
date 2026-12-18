@@ -53,6 +53,27 @@
       </template>
     </div>
 
+    <div id="tab-en_json" class="tab-content hidden">
+      <div class="btn-row en-json-actions">
+        <button id="en-json-open" class="btn" type="button">Mở tệp JSON</button>
+        <button id="en-json-save-as" class="btn btn-primary" type="button" disabled>Lưu vào tệp…</button>
+        <button id="en-json-retry" class="btn hidden" type="button">Thử lưu lại</button>
+      </div>
+      <div id="en-json-file-status" class="status-bar" role="status">Dán JSON bên dưới hoặc mở tệp JSON.</div>
+      <details id="en-json-import" class="en-json-import" open>
+        <summary>Dán JSON từ vựng</summary>
+        <textarea id="en-json-source" aria-label="JSON từ vựng" rows="5" spellcheck="false" placeholder='{"0.0 -> 3.0":{"Family":[{"word":"family","mean":"gia đình"}]}}'></textarea>
+        <div id="en-json-parse-error" class="status-bar error" role="status" hidden></div>
+      </details>
+      <div id="en-json-editor" class="en-json-editor hidden">
+        <div class="en-json-filters">
+          <label>Cấp độ<select id="en-json-level"></select></label>
+          <label>Chủ đề<select id="en-json-topic"></select></label>
+        </div>
+        <div id="en-json-entries" class="en-json-entries"></div>
+      </div>
+    </div>
+
     <!-- ===== IMAGE CONVERT TAB ===== -->
     <div id="tab-imgconv" class="tab-content hidden">
 
@@ -105,5 +126,6 @@
 
   <script src="../lib/marked.min.js"></script>
   <script src="sidepanel.js"></script>
+  <script src="en-json.js"></script>
 </body>
 </html>
