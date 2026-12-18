@@ -118,7 +118,8 @@ html.fullpage .json-editor {
 }
 
 .en-json-import,
-.en-json-entry {
+.en-json-entry,
+.en-json-add-form {
   background: #16161e;
   border: 1px solid #2d2d3d;
   border-radius: 8px;
@@ -154,6 +155,10 @@ html.fullpage .json-editor {
   padding: 0 12px 12px;
 }
 
+.en-json-add-form {
+  padding-top: 12px;
+}
+
 .en-json-editor label {
   display: grid;
   gap: 4px;
@@ -162,6 +167,7 @@ html.fullpage .json-editor {
 }
 
 #tab-en_json textarea,
+#tab-en_json input,
 #tab-en_json select {
   min-width: 0;
   padding: 7px 8px;

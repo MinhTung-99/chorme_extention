@@ -7,6 +7,8 @@
   const retryButton = $('en-json-retry');
   const levelSelect = $('en-json-level');
   const topicSelect = $('en-json-topic');
+  const addButton = $('en-json-add');
+  const addForm = $('en-json-add-form');
   const entriesList = $('en-json-entries');
   const pickerOptions = {
     id: 'en-json',
@@ -56,41 +58,56 @@
     renderEntries();
   }
 
-  function renderEntries() {
-    const entries = data[levelSelect.value]?.[topicSelect.value] ?? [];
-    entriesList.replaceChildren();
-    if (!entries.length) entriesList.textContent = 'Chưa có mục từ.';
-    for (const entry of entries) {
-      const card = document.createElement('details');
-      card.className = 'en-json-entry';
-      card.open = entriesList.childElementCount === 0;
-      const title = document.createElement('summary');
-      title.textContent = entry.word || 'Mục từ trống';
-      card.append(title);
+  function selectedEntries() {
+    if (topicSelect.selectedIndex !== -1) return data[levelSelect.value][topicSelect.value];
+  }
 
-      const fields = document.createElement('div');
-      fields.className = 'en-json-fields';
-      for (const [key, value] of Object.entries(entry)) {
-        if (typeof value !== 'string') continue;
-        const label = document.createElement('label');
-        label.textContent = fieldLabels.get(key) ?? key;
-        const input = document.createElement('textarea');
-        input.rows = key === 'example' ? 3 : 1;
-        input.value = value;
-        input.lang = key === 'mean' ? 'vi' : 'en';
-        input.spellcheck = key === 'example';
-        input.addEventListener('input', () => {
-          entry[key] = input.value;
-          if (key === 'word') title.textContent = entry.word || 'Mục từ trống';
-          dirty = true;
-          void saveChanges();
-        });
-        label.append(input);
-        fields.append(label);
-      }
-      card.append(fields);
-      entriesList.append(card);
+  function showAddForm(visible) {
+    addForm.classList.toggle('hidden', !visible);
+    addButton.setAttribute('aria-expanded', String(visible));
+    if (visible) addForm.elements.namedItem('word').focus();
+  }
+
+  function appendEntry(entry, open) {
+    const card = document.createElement('details');
+    card.className = 'en-json-entry';
+    card.open = open;
+    const title = document.createElement('summary');
+    title.textContent = entry.word || 'Mục từ trống';
+    card.append(title);
+
+    const fields = document.createElement('div');
+    fields.className = 'en-json-fields';
+    for (const [key, value] of Object.entries(entry)) {
+      if (typeof value !== 'string') continue;
+      const label = document.createElement('label');
+      label.textContent = fieldLabels.get(key) ?? key;
+      const input = document.createElement('textarea');
+      input.rows = key === 'example' ? 3 : 1;
+      input.value = value;
+      input.lang = key === 'mean' ? 'vi' : 'en';
+      input.spellcheck = key === 'example';
+      input.addEventListener('input', () => {
+        entry[key] = input.value;
+        if (key === 'word') title.textContent = entry.word || 'Mục từ trống';
+        dirty = true;
+        void saveChanges();
+      });
+      label.append(input);
+      fields.append(label);
     }
+    card.append(fields);
+    entriesList.append(card);
+    return title;
+  }
+
+  function renderEntries() {
+    const entries = selectedEntries();
+    addButton.disabled = !entries;
+    if (!entries) showAddForm(false);
+    entriesList.replaceChildren();
+    if (!entries?.length) entriesList.textContent = 'Chưa có mục từ.';
+    entries?.forEach((entry, index) => appendEntry(entry, index === 0));
   }
 
   function updateFileStatus(message = '', error = false) {
@@ -125,6 +142,8 @@
     source.value = '';
     parseError.hidden = true;
     $('en-json-import').open = false;
+    addForm.reset();
+    showAddForm(false);
     setOptions(levelSelect, Object.keys(data));
     renderTopics();
     $('en-json-editor').classList.remove('hidden');
@@ -209,6 +228,26 @@
 
   openButton.addEventListener('click', () => pickFile(false));
   saveAsButton.addEventListener('click', () => pickFile(true));
+  addButton.addEventListener('click', () => showAddForm(addForm.classList.contains('hidden')));
+  $('en-json-add-cancel').addEventListener('click', () => {
+    addForm.reset();
+    showAddForm(false);
+    addButton.focus();
+  });
+  addForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const entries = selectedEntries();
+    if (!entries) return;
+    const entry = Object.fromEntries(Array.from(new FormData(addForm), ([key, value]) => [key, value.trim()]));
+    if (!entry.word) return;
+    if (!entries.length) entriesList.replaceChildren();
+    entries.push(entry);
+    addForm.reset();
+    showAddForm(false);
+    appendEntry(entry, true).focus();
+    dirty = true;
+    void saveChanges();
+  });
   retryButton.addEventListener('click', async () => {
     picking = true;
     updateFileStatus();

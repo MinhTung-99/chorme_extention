@@ -70,6 +70,20 @@
           <label>Cấp độ<select id="en-json-level"></select></label>
           <label>Chủ đề<select id="en-json-topic"></select></label>
         </div>
+        <div class="btn-row">
+          <button id="en-json-add" class="btn btn-primary" type="button" aria-controls="en-json-add-form" aria-expanded="false" disabled>+ Thêm từ</button>
+        </div>
+        <form id="en-json-add-form" class="en-json-fields en-json-add-form hidden">
+          <label>Từ / cụm từ<input name="word" type="text" required pattern=".*\S.*" lang="en" spellcheck="false" /></label>
+          <label>IPA<input name="ipa" type="text" spellcheck="false" /></label>
+          <label>Nghĩa<input name="mean" type="text" lang="vi" /></label>
+          <label>Từ loại<input name="part_of_speech" type="text" lang="en" /></label>
+          <label>Ví dụ<textarea name="example" rows="3"></textarea></label>
+          <div class="btn-row">
+            <button class="btn btn-primary" type="submit">Thêm vào chủ đề</button>
+            <button id="en-json-add-cancel" class="btn" type="button">Huỷ</button>
+          </div>
+        </form>
         <div id="en-json-entries" class="en-json-entries"></div>
       </div>
     </div>

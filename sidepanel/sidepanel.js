@@ -366,7 +366,7 @@ if (IS_FULLPAGE) document.documentElement.classList.add('fullpage');
 // ============================================================
 const ALL_TABS = [
   { id: 'json',        label: 'JSON',      icon: '{ }', desc: 'Xử lý và thao tác với dữ liệu JSON' },
-  { id: 'en_json',     label: 'en_json',   icon: '', desc: 'Sửa từ vựng trong tệp JSON' },
+  { id: 'en_json',     label: 'EN JSON',   icon: '', desc: 'Sửa từ vựng trong tệp JSON' },
   { id: 'androiddocs', label: 'Android document', icon: '📓', desc: 'Xem & soạn tất cả ghi chú' },
   { id: 'imgconv',     label: 'Webp',      icon: '🖼',  desc: 'Convert ảnh sang WebP, giảm dung lượng' },
 ];
@@ -822,7 +822,7 @@ function setupJsonEditor(panel) {
 
   // Phần nặng (quét lỗi + tìm kiếm) chạy trễ khi gõ, tránh giật khi JSON nhiều item
   function renderJsonHeavy() {
-    if (!findBar.classList.contains('hidden')) runJsonFind(true);
+    if (!findBar.classList.contains('hidden')) runJsonFind({ keepIdx: true, revealMatch: false });
     else jsonFindMarks.innerHTML = '';
     renderJsonErrMarks();
     syncJsonScroll();
@@ -838,7 +838,7 @@ function setupJsonEditor(panel) {
   jsonInput.addEventListener('input', () => renderJsonHighlight(true));
   jsonInput.addEventListener('scroll', syncJsonScroll);
 
-  function runJsonFind(keepIdx = false) {
+  function runJsonFind({ keepIdx = false, revealMatch = true } = {}) {
     const query = findInput.value;
     const text  = jsonInput.value;
 
@@ -863,7 +863,7 @@ function setupJsonEditor(panel) {
     findCount.textContent = jsonFindMatches.length ? `${jsonFindIdx + 1}/${jsonFindMatches.length}` : '0/0';
     findCount.classList.toggle('none', !!query && !jsonFindMatches.length);
 
-    if (jsonFindMatches.length) scrollJsonMatchIntoView();
+    if (revealMatch && jsonFindMatches.length) scrollJsonMatchIntoView();
   }
 
   function scrollJsonMatchIntoView() {
@@ -939,7 +939,7 @@ function setupJsonEditor(panel) {
       renderJsonHighlight();
     }
     jsonFindIdx = keep;
-    runJsonFind(true);
+    runJsonFind({ keepIdx: true });
     replaceInput.focus();
   }
 
